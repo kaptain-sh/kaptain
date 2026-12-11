@@ -16,10 +16,10 @@
 
 use std::collections::BTreeMap;
 
-use aws_sdk_ec2::error::SdkError;
+use aws_sdk_ec2::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_ec2::operation::describe_subnets::DescribeSubnetsError;
-use aws_sdk_ec2::types::{Filter, Subnet};
-use kaptain_api::v1alpha1::aws_node_template::SubnetSelectorTerm;
+use aws_sdk_ec2::types::Filter;
+use kaptain_api::v1alpha1::aws_node_template::{ResolvedSubnet, SubnetSelectorTerm};
 use thiserror::Error;
 
 use super::AwsProvider;
@@ -31,10 +31,28 @@ const SUBNET_PAGE_SIZE: i32 = 500;
 pub enum SubnetResolutionError {
     #[error("invalid subnet selector: {0}")]
     InvalidSelector(&'static str),
-    #[error("failed to describe EC2 subnets: {0}")]
+    #[error("failed to describe EC2 subnets: {}", describe_subnets_error(.0.as_ref()))]
     DescribeSubnets(#[source] Box<SdkError<DescribeSubnetsError>>),
     #[error("EC2 returned a subnet without {0}")]
     InvalidResponse(&'static str),
+}
+
+fn describe_subnets_error(error: &SdkError<DescribeSubnetsError>) -> String {
+    if let Some(code) = error.code() {
+        return match error.message() {
+            Some(message) => format!("{code}: {message}"),
+            None => code.to_owned(),
+        };
+    }
+    // Traverse Display messages without dumping raw HTTP responses or headers.
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 impl AwsProvider {
@@ -51,7 +69,7 @@ impl AwsProvider {
     pub async fn resolve_subnets(
         &self,
         terms: &[SubnetSelectorTerm],
-    ) -> Result<Vec<Subnet>, SubnetResolutionError> {
+    ) -> Result<Vec<ResolvedSubnet>, SubnetResolutionError> {
         if terms.is_empty() {
             return Err(SubnetResolutionError::InvalidSelector(
                 "at least one term is required",
@@ -72,15 +90,16 @@ impl AwsProvider {
                 let subnet = result
                     .map_err(|error| SubnetResolutionError::DescribeSubnets(Box::new(error)))?;
                 let id = subnet
-                    .subnet_id()
+                    .subnet_id
                     .filter(|id| !id.is_empty())
                     .ok_or(SubnetResolutionError::InvalidResponse("an ID"))?;
-                if subnet.availability_zone().is_none_or(str::is_empty) {
-                    return Err(SubnetResolutionError::InvalidResponse(
+                let zone = subnet
+                    .availability_zone
+                    .filter(|zone| !zone.is_empty())
+                    .ok_or(SubnetResolutionError::InvalidResponse(
                         "an Availability Zone",
-                    ));
-                }
-                subnets.insert(id.to_owned(), subnet);
+                    ))?;
+                subnets.insert(id.clone(), ResolvedSubnet { id, zone });
             }
         }
         Ok(subnets.into_values().collect())

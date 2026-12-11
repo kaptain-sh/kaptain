@@ -16,9 +16,11 @@ aws-sdk-iam = "1"
 aws-sdk-ssm = "1"
 clap = { version = "4.5", features = ["derive"] }
 const_format = "0.2"
+futures-util = "0.3"
+http = "1"
 k8s-openapi.workspace = true
 kaptain-api.workspace = true
-kube = { workspace = true, features = ["client", "rustls-tls"] }
+kube = { workspace = true, features = ["client", "runtime", "rustls-tls"] }
 serde.workspace = true
 serde-saphyr.workspace = true
 thiserror = "2.0"

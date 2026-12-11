@@ -6,7 +6,7 @@ metadata:
 spec:
   subnetSelectorTerms:
     - tags:
-        kaptain.sh/discovery: example-cluster
+        na-mock-lab: kind
   securityGroupSelectorTerms:
     - tags:
         kaptain.sh/discovery: example-cluster

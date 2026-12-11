@@ -224,6 +224,35 @@ fn generated_crds_are_cluster_scoped_with_status_subresources() {
     }
 }
 
+#[test]
+fn aws_template_status_records_resolved_subnets_and_condition_generations() {
+    let crd = AWSNodeTemplate::crd();
+    let mut value = sample::<AWSNodeTemplate>(TEMPLATE);
+    value["status"] = json!({
+        "subnets": [{"id": "subnet-aaaa", "zone": "us-east-1a"}],
+        "conditions": [{
+            "type": "SubnetsReady",
+            "status": "True",
+            "observedGeneration": 4,
+            "reason": "Resolved",
+            "message": "",
+            "lastTransitionTime": "2026-12-11T00:00:00Z"
+        }]
+    });
+    assert!(accepts::<AWSNodeTemplateSpec>(&crd, &value));
+    let template: AWSNodeTemplate = serde_json::from_value(value).unwrap();
+    let status = template.status.unwrap();
+    assert_eq!(status.subnets[0].zone, "us-east-1a");
+    assert_eq!(status.conditions[0].observed_generation, Some(4));
+    let definition = schema(&crd);
+    let properties = &definition["properties"]["status"]["properties"];
+    assert!(properties.get("observedGeneration").is_none());
+    assert_eq!(
+        properties["subnets"]["x-kubernetes-list-map-keys"],
+        json!(["id"])
+    );
+}
+
 fn assert_unsigned_bounds<R: DeserializeOwned, S: JsonSchema>(
     crd: &CustomResourceDefinition,
     original: &Value,

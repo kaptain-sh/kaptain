@@ -15,7 +15,9 @@
 //! Controller configuration and cloud clients for KAPTAIN.
 
 mod config;
+mod controllers;
 mod providers;
 
 pub use config::{CloudProvider, Config, ConfigError};
+pub use controllers::aws_node_template::run_aws_node_template_controller;
 pub use providers::aws::{AwsConfigError, AwsProvider, SubnetResolutionError};

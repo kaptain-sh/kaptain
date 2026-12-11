@@ -217,7 +217,7 @@ spec:
             - message: at most one block device may be marked as the kubelet root volume
               rule: "!has(self.blockDeviceMappings) || self.blockDeviceMappings.filter(b, has(b.rootVolume) && b.rootVolume).size() <= 1"
           status:
-            description: Minimal status shared by the initial CRDs; controllers populate it later.
+            description: Resolved dependencies and conditions for the current template specification.
             nullable: true
             properties:
               conditions:
@@ -270,10 +270,22 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              observedGeneration:
-                format: int64
-                nullable: true
-                type: integer
+              subnets:
+                items:
+                  description: A subnet candidate returned by EC2, including its Availability Zone.
+                  properties:
+                    id:
+                      type: string
+                    zone:
+                      type: string
+                  required:
+                  - id
+                  - zone
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec

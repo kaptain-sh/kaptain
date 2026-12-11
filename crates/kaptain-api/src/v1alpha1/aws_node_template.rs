@@ -14,12 +14,11 @@
 
 use std::collections::BTreeMap;
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::{CustomResource, KubeSchema};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator};
 use serde::{Deserialize, Serialize};
-
-use super::common::ResourceStatus;
 
 /// AWS instance identity, networking, image, storage, and bootstrap inputs.
 #[derive(Clone, CustomResource, Debug, Deserialize, KubeSchema, Serialize)]
@@ -28,7 +27,7 @@ use super::common::ResourceStatus;
     version = "v1alpha1",
     kind = "AWSNodeTemplate",
     plural = "awsnodetemplates",
-    status = "ResourceStatus"
+    status = "AWSNodeTemplateStatus"
 )]
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = (
@@ -66,6 +65,26 @@ pub struct AWSNodeTemplateSpec {
     pub kubelet: Option<KubeletConfiguration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_data: Option<String>,
+}
+
+/// Resolved dependencies and conditions for the current template specification.
+#[derive(Clone, Debug, Default, Deserialize, KubeSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AWSNodeTemplateStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["id".into()]))]
+    pub subnets: Vec<ResolvedSubnet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["type".into()]))]
+    pub conditions: Vec<Condition>,
+}
+
+/// A subnet candidate returned by EC2, including its Availability Zone.
+#[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedSubnet {
+    pub id: String,
+    pub zone: String,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]

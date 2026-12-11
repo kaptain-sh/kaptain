@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use aws_sdk_ec2::config::http::HttpResponse;
+use aws_sdk_ec2::error::ErrorMetadata;
+use http::StatusCode;
+
 use super::*;
 
 fn selector(id: Option<&str>, tags: &[(&str, &str)]) -> SubnetSelectorTerm {
@@ -59,4 +63,39 @@ fn filters_combine_id_tags_and_existence_without_losing_constraints() {
             ("tag:purpose", vec!["batch"]),
         ]
     );
+}
+
+#[test]
+fn subnet_errors_include_aws_details_and_transport_causes() {
+    let service = DescribeSubnetsError::generic(
+        ErrorMetadata::builder()
+            .code("UnauthorizedOperation")
+            .message("Example permission denied")
+            .build(),
+    );
+    let response = HttpResponse::new(
+        StatusCode::FORBIDDEN.as_u16().try_into().unwrap(),
+        "".into(),
+    );
+    let failures = [
+        (
+            SdkError::service_error(service, response),
+            "UnauthorizedOperation: Example permission denied",
+        ),
+        (
+            SdkError::timeout_error(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Example endpoint timeout",
+            )),
+            "request has timed out: Example endpoint timeout",
+        ),
+    ];
+    for (source, expected) in failures {
+        let error = SubnetResolutionError::DescribeSubnets(Box::new(source));
+        assert_eq!(
+            error.to_string(),
+            format!("failed to describe EC2 subnets: {expected}")
+        );
+        assert!(std::error::Error::source(&error).is_some());
+    }
 }
