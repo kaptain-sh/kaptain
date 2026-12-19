@@ -23,6 +23,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
+use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher::Event;
 use kube::runtime::{reflector, watcher};
@@ -419,20 +420,28 @@ async fn planned_quota_survives_a_restart_until_actual_capacity_is_known() {
     let mut instance = in_flight("default/job");
     instance.metadata.labels = Some([(LABEL_NODE_POOL.into(), "workers".into())].into());
     instance.spec.requirements = serde_saphyr::from_str(
-        r#"
-- { key: kaptain.sh/instance-cpu, operator: Lte, values: ['4'] }
-- { key: kaptain.sh/instance-memory, operator: Lte, values: ['8192'] }
-"#,
+        "[{key: kaptain.sh/instance-memory, operator: Lte, values: ['8192']}]",
     )
     .unwrap();
-    for expected in ["{cpu: '4', memory: 8Gi}", "{cpu: '2', memory: 4Gi}"] {
+    let limits = serde_saphyr::from_str("{cpu: '4', memory: 16Gi}").unwrap();
+    let remaining = async |instance: &NodeInstance| {
         let pools = capacity::pool_usage(&[], &[Arc::new(instance.clone())]).await;
-        let mut usage = PoolResources::default();
-        usage.charge(Some(&serde_saphyr::from_str(expected).unwrap()), None);
-        assert_eq!(pools["workers"], usage);
-        instance.status.get_or_insert_default().capacity =
-            serde_saphyr::from_str("{cpu: '2', memory: 4Gi}").unwrap();
+        let budget = pools["workers"].remaining(Some(&limits)).unwrap();
+        (budget.cores, budget.memory_mib)
+    };
+    assert_eq!(remaining(&instance).await, (0, 0));
+    for (value, expected) in [
+        ("invalid", (0, 0)),
+        (r#"{"cpu":"2","memory":"7577Mi"}"#, (2, 16384 - 7577)),
+    ] {
+        instance
+            .annotations_mut()
+            .insert(capacity::PLANNED_CAPACITY.into(), value.into());
+        assert_eq!(remaining(&instance).await, expected);
     }
+    instance.status.get_or_insert_default().capacity =
+        serde_saphyr::from_str("{cpu: '1', memory: 4Gi}").unwrap();
+    assert_eq!(remaining(&instance).await, (3, 12288));
 }
 
 #[tokio::test]

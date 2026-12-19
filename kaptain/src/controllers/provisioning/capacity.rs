@@ -20,11 +20,9 @@ use std::sync::{Arc, Weak};
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
-use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
-use kaptain_api::v1alpha1::node_pool::RequirementOperator;
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 
@@ -32,11 +30,12 @@ use super::nomination::{Selection, has_condition, in_flight};
 use super::pod;
 use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE};
 use crate::controllers::instance_type::PoolResources;
-use crate::labels::{LABEL_INSTANCE_CPU, LABEL_INSTANCE_MEMORY, LABEL_NODE_POOL};
-use crate::providers::instance_type::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
+use crate::labels::LABEL_NODE_POOL;
+use crate::providers::instance_type::{Allocatable, ResourceList};
 use crate::scheduling::resources::{Requests, ResourceError, ResourceRequests, units};
 use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
 
+pub(super) const PLANNED_CAPACITY: &str = "kaptain.sh/planned-capacity";
 const POD_SUCCEEDED: &str = "Succeeded";
 const POD_FAILED: &str = "Failed";
 
@@ -305,36 +304,17 @@ fn charge(
             .map(|s| &s.capacity);
         let registered = node.and_then(|n| n.status.as_ref()?.capacity.as_ref());
         let usage = pools.entry(pool.clone()).or_default();
-        if actual.is_none_or(ResourceList::is_empty) && registered.is_none() {
-            let reserved = instance.map(planned_capacity);
+        if actual.is_none_or(ResourceList::is_empty)
+            && registered.is_none_or(ResourceList::is_empty)
+        {
+            let reserved = instance
+                .and_then(|i| i.annotations().get(PLANNED_CAPACITY))
+                .and_then(|value| serde_json::from_str::<ResourceList>(value).ok());
             usage.charge(reserved.as_ref(), None);
         } else {
             usage.charge(actual, registered);
         }
     }
-}
-
-// Hard Lte constraints bound every allowed machine. Missing bounds stay unknown.
-fn planned_capacity(instance: &NodeInstance) -> ResourceList {
-    let mut bounds = ResourceList::new();
-    for rule in &instance.spec.requirements {
-        let (RequirementOperator::Lte, [value]) = (&rule.operator, rule.values.as_slice()) else {
-            continue;
-        };
-        let Ok(value) = value.parse::<u64>() else {
-            continue;
-        };
-        match rule.key.as_str() {
-            LABEL_INSTANCE_CPU => {
-                bounds.insert(RESOURCE_CPU.into(), Quantity(value.to_string()));
-            }
-            LABEL_INSTANCE_MEMORY => {
-                bounds.insert(RESOURCE_MEMORY.into(), Quantity(format!("{value}Mi")));
-            }
-            _ => {}
-        }
-    }
-    bounds
 }
 
 fn completed(pod: &Pod) -> bool {

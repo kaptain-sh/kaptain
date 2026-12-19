@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Convert the final offering IDs to the AND-only requirements supported by NodeInstance.
+//! Project the final offerings into NodeInstance requirements and a separate pool reservation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,10 +22,10 @@ use kaptain_api::v1alpha1::NodeInstanceSpec;
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
 use super::PlannedNode;
-use crate::labels::{
-    LABEL_CAPACITY_TYPE, LABEL_INSTANCE_CPU, LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_TYPE, LABEL_ZONE,
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
+use crate::providers::instance_type::{
+    Allocatable, InstanceType, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList,
 };
-use crate::providers::instance_type::{Allocatable, InstanceType, RESOURCE_CPU};
 use crate::scheduling::PoolView;
 
 // Each In list in the CRD allows up to 100 values.
@@ -34,10 +34,11 @@ const MAX_VALUES: usize = 100;
 pub(super) struct LaunchOptions {
     requirements: Vec<Requirement>,
     overhead: Allocatable,
+    planned_capacity: ResourceList,
 }
 
 impl PlannedNode<'_> {
-    pub(crate) fn spec(&self, pools: &[PoolView<'_>]) -> NodeInstanceSpec {
+    pub(crate) fn launch(&self, pools: &[PoolView<'_>]) -> (NodeInstanceSpec, &ResourceList) {
         let pool = pools[self.pool];
         // Replicas share the same options, but each node has its own workload sum.
         let launch = self
@@ -58,14 +59,15 @@ impl PlannedNode<'_> {
             })
             .collect();
         let node = pool.pool.spec.node.as_ref();
-        NodeInstanceSpec {
+        let spec = NodeInstanceSpec {
             template_ref: pool.pool.spec.template_ref.clone(),
             requirements: launch.requirements.clone(),
             preferred_requirements: Vec::new(),
             requests,
             taints: node.map(|n| n.taints.clone()).unwrap_or_default(),
             startup_taints: node.map(|n| n.startup_taints.clone()).unwrap_or_default(),
-        }
+        };
+        (spec, &launch.planned_capacity)
     }
 }
 
@@ -89,15 +91,9 @@ impl LaunchOptions {
             .and_then(|ds| ds.get(first))
             .map(|(requests, _)| requests.clone())
             .unwrap_or_default();
-        Self {
-            requirements: Self::requirements(pool, ids, first),
-            overhead,
-        }
-    }
 
-    // Start with the cheapest real offering. Expand only if every combination
-    // remains valid with the same DaemonSet requests.
-    fn requirements(pool: PoolView<'_>, ids: &BitSet, first: usize) -> Vec<Requirement> {
+        // Expand the cheapest offering only when all combinations are valid
+        // and have the same DaemonSet requests.
         let (_, offer) = pool.offering(first);
         let zone = offer.zone.as_str();
         let kind = offer.capacity_type.as_str();
@@ -117,8 +113,7 @@ impl LaunchOptions {
             (offer.price.is_none(), offer.price, &machine.name)
         });
         types.truncate(MAX_VALUES);
-        let mut requirements =
-            Self::pool_requirements(pool, types.iter().map(|(machine, _)| *machine));
+        let planned_capacity = planned_capacity(pool, types.iter().map(|(machine, _)| *machine));
         let types: Vec<_> = types
             .into_iter()
             .map(|(machine, _)| machine.name.as_str())
@@ -141,6 +136,7 @@ impl LaunchOptions {
             })
             .collect();
 
+        let mut requirements = Self::pool_requirements(pool);
         for (key, values) in [
             (LABEL_INSTANCE_TYPE, types),
             (LABEL_ZONE, zones),
@@ -152,17 +148,15 @@ impl LaunchOptions {
                 values: values.into_iter().map(String::from).collect(),
             });
         }
-        requirements
+        Self {
+            requirements,
+            overhead,
+            planned_capacity,
+        }
     }
 
-    // Persist whole-machine upper bounds so a restarted controller can account for
-    // unlaunched instances without confusing workload requests with machine capacity.
-    fn pool_requirements<'a>(
-        pool: PoolView<'_>,
-        machines: impl Iterator<Item = &'a InstanceType>,
-    ) -> Vec<Requirement> {
-        let mut requirements: Vec<_> = pool
-            .pool
+    fn pool_requirements(pool: PoolView<'_>) -> Vec<Requirement> {
+        pool.pool
             .spec
             .requirements
             .iter()
@@ -173,28 +167,30 @@ impl LaunchOptions {
                 )
             })
             .cloned()
-            .collect();
-        let Some(limits) = &pool.pool.spec.limits else {
-            return requirements;
-        };
-        let (mut cores, mut memory) = (0, 0);
-        for machine in machines {
-            let size = &machine.capacity;
-            cores = cores.max(size.cpu_cores);
-            memory = memory.max(size.memory_mib);
-        }
-        for (key, limit, maximum) in [
-            (LABEL_INSTANCE_CPU, &limits.cpu, i64::from(cores)),
-            (LABEL_INSTANCE_MEMORY, &limits.memory, memory),
-        ] {
-            if limit.is_some() {
-                requirements.push(Requirement {
-                    key: key.into(),
-                    operator: RequirementOperator::Lte,
-                    values: vec![maximum.to_string()],
-                });
-            }
-        }
-        requirements
+            .collect()
     }
+}
+
+// Reserve each limited dimension across the final types. Node capacity can
+// differ from the provider's raw instance labels, e.g. after VM overhead.
+fn planned_capacity<'a>(
+    pool: PoolView<'_>,
+    machines: impl Iterator<Item = &'a InstanceType>,
+) -> ResourceList {
+    let mut reserved = ResourceList::new();
+    let Some(limits) = &pool.pool.spec.limits else {
+        return reserved;
+    };
+    let (mut cores, mut memory) = (0, 0);
+    for machine in machines {
+        cores = cores.max(machine.capacity.cpu_cores);
+        memory = memory.max(machine.capacity.memory_mib);
+    }
+    if limits.cpu.is_some() {
+        reserved.insert(RESOURCE_CPU.into(), Quantity(cores.to_string()));
+    }
+    if limits.memory.is_some() {
+        reserved.insert(RESOURCE_MEMORY.into(), Quantity(format!("{memory}Mi")));
+    }
+    reserved
 }

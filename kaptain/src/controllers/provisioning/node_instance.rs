@@ -218,7 +218,8 @@ fn build(plan: &PlannedNode<'_>, pools: &[PoolView<'_>], existing: &HashSet<&str
     pods.sort_unstable();
     let nominations = pods.join(",");
     let name = instance_name(&pool_name, &nominations, existing);
-    let mut instance = NodeInstance::new(&name, plan.spec(pools));
+    let (spec, planned_capacity) = plan.launch(pools);
+    let mut instance = NodeInstance::new(&name, spec);
     if let Some(node) = &pool.spec.node {
         let mut labels = node.labels.clone();
         for key in [LABEL_INSTANCE_TYPE, LABEL_ZONE, LABEL_CAPACITY_TYPE] {
@@ -229,9 +230,13 @@ fn build(plan: &PlannedNode<'_>, pools: &[PoolView<'_>], existing: &HashSet<&str
     instance
         .labels_mut()
         .insert(LABEL_NODE_POOL.into(), pool_name);
-    instance
-        .annotations_mut()
-        .insert(NOMINATED_PODS.into(), nominations);
+    let annotations = instance.annotations_mut();
+    annotations.insert(NOMINATED_PODS.into(), nominations);
+    if !planned_capacity.is_empty() {
+        let value = serde_json::to_string(planned_capacity)
+            .expect("resource names and quantities serialize as strings");
+        annotations.insert(capacity::PLANNED_CAPACITY.into(), value);
+    }
     instance
         .owner_references_mut()
         .extend(pool.controller_owner_ref(&()));

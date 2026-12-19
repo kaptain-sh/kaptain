@@ -22,8 +22,10 @@ use crate::labels::{
     LABEL_CAPACITY_TYPE, LABEL_INSTANCE_CPU, LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_TYPE, LABEL_ZONE,
 };
 use crate::providers::instance_type::{
-    Capacity, CapacityType, HourlyPrice, InstanceType, Offering, RESOURCE_CPU, RESOURCE_PODS,
+    Capacity, CapacityType, HourlyPrice, InstanceType, Offering, RESOURCE_CPU, RESOURCE_MEMORY,
+    RESOURCE_PODS,
 };
+use crate::scheduling::requirements::satisfies;
 use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, required_anti_affinity};
 
 fn pool(name: &str, priority: i32) -> NodePool {
@@ -114,7 +116,7 @@ spec:
             .await;
         assert_eq!((plan.nodes.len(), plan.rejected), (1, 2));
         assert_eq!(plan.nodes[0].pods, [&small, &east]);
-        let spec = plan.nodes[0].spec(&pools);
+        let (spec, _) = plan.nodes[0].launch(&pools);
         assert_eq!(spec.requests[RESOURCE_CPU].0, "2000m");
         assert_eq!(spec.requests[RESOURCE_PODS].0, "3");
         assert_eq!(plan.nodes[0].options.ids.iter().collect::<Vec<_>>(), [0]);
@@ -173,7 +175,7 @@ async fn launch_constraints_never_recombine_unavailable_offerings() {
     let plan = BatchMatches::new(&pools, usize::MAX)
         .pack(vec![demand(&job)], &AntiAffinity::default())
         .await;
-    let spec = plan.nodes[0].spec(&pools);
+    let (spec, reserved) = plan.nodes[0].launch(&pools);
     let values = |key: &str| {
         &spec
             .requirements
@@ -185,8 +187,53 @@ async fn launch_constraints_never_recombine_unavailable_offerings() {
     assert_eq!(values(LABEL_INSTANCE_TYPE).as_slice(), ["type-2", "type-4"]);
     assert_eq!(values(LABEL_ZONE).as_slice(), ["east"]);
     assert_eq!(values(LABEL_CAPACITY_TYPE).as_slice(), ["spot"]);
-    assert_eq!(values(LABEL_INSTANCE_CPU).as_slice(), ["4"]);
-    assert_eq!(values(LABEL_INSTANCE_MEMORY).as_slice(), ["8192"]);
+    assert!(
+        spec.requirements
+            .iter()
+            .all(|r| !matches!(r.key.as_str(), LABEL_INSTANCE_CPU | LABEL_INSTANCE_MEMORY))
+    );
+    assert_eq!(reserved[RESOURCE_CPU].0, "4");
+    assert_eq!(reserved[RESOURCE_MEMORY].0, "8192Mi");
+}
+
+#[tokio::test]
+async fn launch_keeps_raw_memory_constraints_separate_from_node_capacity() {
+    let mut pool = pool("a", 0);
+    pool.spec.limits.as_mut().unwrap().cpu = None;
+    pool.spec.requirements = serde_saphyr::from_str(
+        "[{key: kaptain.sh/instance-memory, operator: Lte, values: ['8192']}]",
+    )
+    .unwrap();
+    let mut m5 = machine("east", 2, None);
+    m5.name = "m5.large".into();
+    m5.labels = [
+        (LABEL_INSTANCE_TYPE.into(), m5.name.clone()),
+        (LABEL_INSTANCE_MEMORY.into(), "8192".into()),
+    ]
+    .into();
+    m5.capacity = Capacity::new(2, 7577);
+    let types = [m5];
+    let index = OnceCell::new();
+    let mut view = view(&pool, &types, &index);
+    view.budget.memory_mib = 8192;
+    let pools = [view];
+    let job = pod(500, "");
+    let plan = BatchMatches::new(&pools, usize::MAX)
+        .pack(vec![demand(&job)], &AntiAffinity::default())
+        .await;
+    let (spec, reserved) = plan.nodes[0].launch(&pools);
+    assert!(
+        spec.requirements
+            .iter()
+            .all(|r| satisfies(r, view.label(0, &r.key)))
+    );
+    assert!(
+        spec.requirements
+            .iter()
+            .any(|r| r.key == LABEL_INSTANCE_MEMORY && !satisfies(r, Some("8193")))
+    );
+    assert_eq!(reserved[RESOURCE_MEMORY].0, "7577Mi");
+    assert!(!reserved.contains_key(RESOURCE_CPU));
 }
 
 #[tokio::test]
