@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Simulate moving a node's workloads without changing the live Pods.
+//! Simulate moving workloads off one or more nodes without changing the live Pods.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ pub(in crate::controllers) trait Simulator: Send + 'static {
     /// or None if a complete placement cannot be proven.
     fn simulate(
         &mut self,
-        source: &str,
+        sources: &[&str],
         workloads: Vec<Pod>,
     ) -> impl Future<Output = Option<Vec<NodeInstance>>> + Send;
 }
@@ -40,7 +40,7 @@ pub(in crate::controllers) trait ReplacementWriter {
     /// Recheck pool limits and nominations after the caller persists the plan.
     fn submit_replacements(
         &mut self,
-        source: &str,
+        sources: &[&str],
         replacements: Vec<NodeInstance>,
     ) -> impl Future<Output = bool> + Send;
 }
@@ -53,9 +53,12 @@ pub(super) struct Scheduler<C: InstanceCatalog> {
 impl<C: InstanceCatalog> Simulator for Scheduler<C> {
     async fn simulate(
         &mut self,
-        source: &str,
+        sources: &[&str],
         mut workloads: Vec<Pod>,
     ) -> Option<Vec<NodeInstance>> {
+        if sources.is_empty() {
+            return None;
+        }
         if workloads.is_empty() {
             return Some(Vec::new());
         }
@@ -72,7 +75,7 @@ impl<C: InstanceCatalog> Simulator for Scheduler<C> {
             return None;
         }
         let pods = provisioner.pods.ready().await.ok()?.state();
-        selection.mode = PlacementMode::Relocate { source };
+        selection.mode = PlacementMode::Relocate { sources };
         selection.pods = &pods;
         selection.pending = workloads.iter().collect();
         let (capacity, daemon_sets, placement) = provisioner
@@ -114,9 +117,13 @@ impl<C: InstanceCatalog> Simulator for Scheduler<C> {
 }
 
 impl<C: InstanceCatalog> ReplacementWriter for Scheduler<C> {
-    async fn submit_replacements(&mut self, source: &str, replacements: Vec<NodeInstance>) -> bool {
+    async fn submit_replacements(
+        &mut self,
+        sources: &[&str],
+        replacements: Vec<NodeInstance>,
+    ) -> bool {
         self.provisioner
-            .submit_replacements::<C::Template>(source, replacements)
+            .submit_replacements::<C::Template>(sources, replacements)
             .await
     }
 }

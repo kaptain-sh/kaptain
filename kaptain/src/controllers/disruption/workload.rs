@@ -32,12 +32,15 @@ const ALWAYS_ALLOW: &str = "AlwaysAllow";
 
 pub(super) async fn load_movable(
     api: &Api<Pod>,
-    node: &str,
+    nodes: &[&str],
     budgets: &Api<PodDisruptionBudget>,
     limits: Option<EvictionLimits>,
 ) -> Result<Option<Vec<Pod>>, kube::Error> {
-    let params = ListParams::default().fields(&format!("spec.nodeName={node}"));
-    let mut pods = api.list(&params).await?.items;
+    let mut pods = Vec::new();
+    for node in nodes {
+        let params = ListParams::default().fields(&format!("spec.nodeName={node}"));
+        pods.extend(api.list(&params).await?.items);
+    }
     pods.retain(|pod| bound(pod).is_some());
     if pods.is_empty() {
         return Ok(Some(pods));
@@ -136,10 +139,7 @@ impl EvictionLimits {
         candidates: &mut Vec<(&NodePool, Candidate<'_>)>,
         pods: &[Arc<Pod>],
     ) {
-        let mut eligible: HashSet<_> = candidates
-            .iter()
-            .filter_map(|(_, c)| c.node.metadata.name.as_deref())
-            .collect();
+        let mut eligible: HashSet<_> = candidates.iter().map(|(_, c)| c.node_name).collect();
         for pod in pods {
             if let Some(name) = bound(pod)
                 && eligible.contains(name)
@@ -148,13 +148,7 @@ impl EvictionLimits {
                 eligible.remove(name);
             }
         }
-        candidates.retain(|(_, c)| {
-            c.node
-                .metadata
-                .name
-                .as_deref()
-                .is_some_and(|name| eligible.contains(name))
-        });
+        candidates.retain(|(_, c)| eligible.contains(c.node_name));
     }
 }
 

@@ -161,7 +161,7 @@ impl Provisioner {
     // Revalidate the entire replacement set before submitting any part of it.
     pub(super) async fn submit_replacements<T: NodeTemplate>(
         &self,
-        source: &str,
+        sources: &[&str],
         requests: Vec<NodeInstance>,
     ) -> bool {
         let mut writer = self.writer.lock().await;
@@ -184,7 +184,7 @@ impl Provisioner {
                 || request.annotations().get(NODE_POOL_SNAPSHOT) != Some(&pool_snapshot(&pool))
                 || writer.pending.contains_key(&request.name_any())
                 || batch.instances.get(&ObjectRef::from_obj(request)).is_some()
-                || !batch.still_bound(request, source, pods)
+                || !batch.still_bound(request, sources, pods)
             {
                 return false;
             }
@@ -332,7 +332,7 @@ impl Submission {
         Some(batch)
     }
 
-    fn still_bound(&self, request: &NodeInstance, source: &str, pods: &Store<Pod>) -> bool {
+    fn still_bound(&self, request: &NodeInstance, sources: &[&str], pods: &Store<Pod>) -> bool {
         let now = Timestamp::now().as_second();
         nomination::nominated_pods(request).all(|name| {
             let Some((namespace, pod)) = name.split_once('/') else {
@@ -341,7 +341,8 @@ impl Submission {
             let key = ObjectRef::new(pod).within(namespace);
             self.nominations.get(name).is_none_or(|&until| until <= now)
                 && pods.get(&key).is_some_and(|pod| {
-                    bound(&pod) == Some(source) && pod.metadata.deletion_timestamp.is_none()
+                    bound(&pod).is_some_and(|name| sources.contains(&name))
+                        && pod.metadata.deletion_timestamp.is_none()
                 })
         })
     }

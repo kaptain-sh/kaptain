@@ -120,9 +120,11 @@ impl Capacity {
             }
         })
         .await;
-        // Exclude the source from placement, but keep its full quota charge.
-        if let PlacementMode::Relocate { source } = selection.mode {
-            result.nodes.remove(source);
+        // Exclude every source from placement while still charging its full quota.
+        if let PlacementMode::Relocate { sources } = selection.mode {
+            for &source in sources {
+                result.nodes.remove(source);
+            }
         }
         result
             .reserve_pods(nodes, selection, &registered, sets, cache)

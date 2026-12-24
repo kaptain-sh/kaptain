@@ -17,12 +17,12 @@
 mod activity;
 mod budget;
 mod candidate;
-mod drifted;
-mod empty;
 mod execution;
-mod rotation;
+mod planner;
+mod strategy;
 mod workload;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use futures_util::{StreamExt, stream};
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::node_pool::{DisruptionReason, DisruptionRecord, PoolLifecycle};
+use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::{Patch, PatchParams};
 use kube::{Api, Client, ResourceExt};
@@ -40,8 +40,7 @@ use tokio::time::sleep;
 pub(super) use self::activity::Activity;
 pub(super) use self::candidate::owned_by;
 use self::candidate::{Candidate, Snapshot, Waiting, active_pools};
-use self::empty::Empty;
-use self::rotation::Rotation;
+use self::planner::Planner;
 use super::node_template::NodeTemplate;
 use super::provisioning::{ReplacementWriter, Simulator};
 use crate::providers::drift::DriftProvider;
@@ -56,32 +55,6 @@ fn elapsed(start: Timestamp, now: Timestamp, duration: Duration) -> bool {
     now >= start && now.duration_since(start).unsigned_abs() >= duration
 }
 
-/// Strategies select candidates. The controller owns observation and revalidation.
-trait Strategy: Sized {
-    const REASON: DisruptionReason;
-
-    fn active(pool: &NodePool) -> Option<Self> {
-        enabled(pool, Self::REASON)
-            .then(|| Self::for_pool(pool))
-            .flatten()
-    }
-
-    fn for_pool(pool: &NodePool) -> Option<Self>;
-    fn should_disrupt(&self, candidate: &Candidate<'_>, now: Timestamp) -> bool;
-}
-
-fn enabled(pool: &NodePool, reason: DisruptionReason) -> bool {
-    let spec = &pool.spec;
-    pool.metadata.deletion_timestamp.is_none()
-        && matches!(spec.lifecycle, PoolLifecycle::Active)
-        && !spec.coordinated_disruption
-        && duration(&spec.reuse_ttl).is_some_and(|ttl| ttl.is_zero())
-        && spec
-            .disruption_rules
-            .iter()
-            .any(|rule| rule.reasons.contains(&reason))
-}
-
 fn duration(value: &str) -> Option<Duration> {
     let value = value.parse::<kube::core::Duration>().ok()?;
     (!value.is_negative()).then(|| value.into())
@@ -91,18 +64,6 @@ fn history(pool: &NodePool) -> &[DisruptionRecord] {
     pool.status
         .as_ref()
         .map_or(&[], |s| s.disruptions.as_slice())
-}
-
-/// An Empty batch can be trimmed to the budget. A drifted source and its
-/// replacements must be accepted together.
-enum DisruptionPlan<'a> {
-    Empty {
-        remove: Vec<Candidate<'a>>,
-    },
-    Drifted {
-        remove: Candidate<'a>,
-        create: Vec<NodeInstance>,
-    },
 }
 
 struct Controller {
@@ -115,6 +76,7 @@ struct Controller {
     node_api: Api<Node>,
     pod_api: Api<Pod>,
     activity: Activity,
+    queue: HashMap<String, execution::Command>,
     kind: String,
 }
 
@@ -126,7 +88,7 @@ pub(super) fn register<T: NodeTemplate>(
     scheduler: impl Simulator + ReplacementWriter,
     activity: Activity,
 ) {
-    let rotation = Rotation::new(client.clone(), templates, provider, scheduler);
+    let planner = Planner::new(client.clone(), templates, provider, scheduler);
     let pool_api = Api::all(client.clone());
     let instance_api = Api::all(client.clone());
     let node_api = Api::all(client.clone());
@@ -142,22 +104,23 @@ pub(super) fn register<T: NodeTemplate>(
         node_api,
         pod_api,
         activity,
+        queue: HashMap::new(),
         kind: T::kind(&()).into_owned(),
     };
-    manager.add(controller.run(rotation));
+    manager.add(controller.run(planner));
 }
 
 impl Controller {
     async fn run(
-        self,
-        mut rotation: Rotation<
+        mut self,
+        mut planner: Planner<
             impl DriftProvider<Template: NodeTemplate>,
             impl Simulator + ReplacementWriter,
         >,
     ) {
         let mut waiting = Waiting::default();
         loop {
-            if self.scan(&mut waiting, &mut rotation).await.is_none() {
+            if self.scan(&mut waiting, &mut planner).await.is_none() {
                 waiting = Waiting::default();
                 tracing::debug!("Deferring disruption evaluation until caches are synchronized");
             }
@@ -166,9 +129,9 @@ impl Controller {
     }
 
     async fn scan(
-        &self,
+        &mut self,
         waiting: &mut Waiting,
-        rotation: &mut Rotation<
+        planner: &mut Planner<
             impl DriftProvider<Template: NodeTemplate>,
             impl Simulator + ReplacementWriter,
         >,
@@ -185,7 +148,12 @@ impl Controller {
         let pods = if active.is_empty() {
             *waiting = Waiting::default();
             // Disabled pools may still have interrupted reservations to recover.
-            if pools.iter().all(|pool| history(pool).is_empty()) {
+            if self.queue.is_empty()
+                && pools.iter().all(|pool| history(pool).is_empty())
+                && !nodes
+                    .iter()
+                    .any(|node| node.annotations().contains_key(REASON))
+            {
                 return Some(());
             }
             Vec::new()
@@ -194,54 +162,46 @@ impl Controller {
         };
         let instances = self.instances.ready().await.ok()?.state();
         let snapshot = Snapshot::new(&instances, &nodes, &pods);
+        self.clear_orphan_marks(&pools, &nodes, &snapshot).await;
         let mut selection = snapshot.select(&active, &self.activity, waiting, Timestamp::now());
-        self.sync_activity(selection.updates).await;
-        let mut changed = self
-            .resume_rotations(rotation, &pools, &snapshot, &mut selection.drifted)
+        self.sync_activity(std::mem::take(&mut selection.updates))
             .await;
-        match rotation
-            .plan(self, &pools, &snapshot, selection.drifted)
-            .await
-        {
-            Ok(Some((pool, plan))) => {
-                changed.insert(pool.name_any());
+        let mut changed = self
+            .process_queue(planner, &pools, &snapshot, &mut selection)
+            .await;
+        for reason in strategy::ORDER {
+            let mut candidates = selection.take(reason);
+            candidates.retain(|pool, _| !changed.contains(*pool));
+            if candidates.is_empty() {
+                continue;
+            }
+            let plans =
+                match strategy::plan(reason, planner, self, &pools, &snapshot, candidates).await {
+                    Ok(plans) => plans,
+                    Err(error) => {
+                        tracing::warn!(?reason, %error, "Disruption planning deferred");
+                        continue;
+                    }
+                };
+            for (pool, plan) in plans {
+                let name = pool.name_any();
+                // Never overwrite a pool reservation from an earlier plan in this scan.
+                if !changed.insert(name.clone()) {
+                    continue;
+                }
                 if let Err(error) = self
-                    .execute_plan(pool, &snapshot, plan, waiting, rotation)
+                    .execute_plan(pool, &snapshot, plan, waiting, planner)
                     .await
                 {
-                    tracing::warn!(pool = pool.name_any(), %error, "Drift rotation deferred");
-                }
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "Drift planning deferred"),
-        }
-        for pool in &pools {
-            let name = pool.name_any();
-            // Do not overwrite a reservation with an older pool status from this scan.
-            if changed.contains(&name) {
-                continue;
-            }
-            let remove = selection.empty.remove(name.as_str()).unwrap_or_default();
-            if remove.is_empty() && history(pool).is_empty() {
-                continue;
-            }
-            if let Err(error) = self
-                .execute_plan(
-                    pool,
-                    &snapshot,
-                    DisruptionPlan::Empty { remove },
-                    waiting,
-                    rotation,
-                )
-                .await
-            {
-                if error.is_conflict() {
-                    tracing::debug!(
-                        pool = name,
-                        "Disruption state changed, retrying on the next scan"
-                    );
-                } else {
-                    tracing::warn!(pool = name, %error, "Empty node evaluation failed");
+                    if error.is_conflict() {
+                        tracing::debug!(
+                            pool = name,
+                            ?reason,
+                            "Disruption state changed, retrying on the next scan"
+                        );
+                    } else {
+                        tracing::warn!(pool = name, ?reason, %error, "Disruption deferred");
+                    }
                 }
             }
         }

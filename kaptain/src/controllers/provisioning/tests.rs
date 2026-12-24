@@ -761,7 +761,9 @@ async fn relocation_requires_ready_instances_even_before_node_name_is_recorded()
     let mut cache = PodRequests::default();
     let normal = Capacity::snapshot(&nodes, &instances, &selection, now, &[], &mut cache).await;
     assert!(normal.nodes.contains_key("registered"));
-    selection.mode = PlacementMode::Relocate { source: "other" };
+    selection.mode = PlacementMode::Relocate {
+        sources: &["other"],
+    };
     let moving = Capacity::snapshot(&nodes, &instances, &selection, now, &[], &mut cache).await;
     assert!(moving.nodes.is_empty());
     assert_eq!(normal.pools, moving.pools);
@@ -780,7 +782,9 @@ async fn relocation_requires_room_for_every_draining_workload() {
     let instances = [Arc::new(deleting)];
     let now = Timestamp::UNIX_EPOCH;
     let mut selection = selection::reservations(&instances, now);
-    selection.mode = PlacementMode::Relocate { source: "source" };
+    selection.mode = PlacementMode::Relocate {
+        sources: &["source"],
+    };
     let mut capacity = Capacity::snapshot(
         &nodes,
         &instances,
@@ -851,7 +855,7 @@ async fn provisioning_and_rotation_share_the_last_slot_before_the_watch_catches_
             writer: Mutex::new(Writer::new(Api::all(Client::new(service, "default")))),
         };
         let replace =
-            provisioner.submit_replacements::<AWSNodeTemplate>("source", vec![replacement]);
+            provisioner.submit_replacements::<AWSNodeTemplate>(&["source"], vec![replacement]);
         let provision = provisioner.submit(&plans, &pools);
         let accepted = if rotation_first {
             tokio::join!(biased; replace, provision).0

@@ -30,7 +30,7 @@ pub(super) enum PlacementMode<'a> {
     #[default]
     Provision,
     Relocate {
-        source: &'a str,
+        sources: &'a [&'a str],
     },
 }
 

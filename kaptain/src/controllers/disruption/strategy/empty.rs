@@ -12,30 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reclaim nodes with no bound workloads or pending scheduling demand.
+//! Batch empty nodes for independent deletion within each pool.
 
-use std::time::Duration;
+use std::sync::Arc;
 
-use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodePool;
 use kaptain_api::v1alpha1::node_pool::DisruptionReason;
 
-use super::{Candidate, Strategy, duration, elapsed};
+use super::super::candidate::ByPool;
+use super::super::planner::{Plan, Plans};
 
-pub(super) struct Empty {
-    delay: Duration,
-}
-
-impl Strategy for Empty {
-    const REASON: DisruptionReason = DisruptionReason::Empty;
-
-    fn for_pool(pool: &NodePool) -> Option<Self> {
-        Some(Self {
-            delay: duration(&pool.spec.consolidate_after)?,
+pub(super) fn plan<'a>(pools: &'a [Arc<NodePool>], mut candidates: ByPool<'a>) -> Plans<'a> {
+    pools
+        .iter()
+        .filter_map(|pool| {
+            let remove = candidates.remove(pool.metadata.name.as_deref()?)?;
+            Some((
+                pool.as_ref(),
+                Plan {
+                    reason: DisruptionReason::Empty,
+                    remove,
+                    create: Vec::new(),
+                },
+            ))
         })
-    }
-
-    fn should_disrupt(&self, candidate: &Candidate<'_>, now: Timestamp) -> bool {
-        !candidate.busy && elapsed(candidate.last_activity, now, self.delay)
-    }
+        .collect()
 }

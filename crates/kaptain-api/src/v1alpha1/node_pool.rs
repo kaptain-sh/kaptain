@@ -182,7 +182,7 @@ pub struct DisruptionRule {
     pub time_zone: String,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 pub enum DisruptionReason {
     Empty,
     Drifted,

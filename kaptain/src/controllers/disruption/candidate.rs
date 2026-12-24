@@ -20,12 +20,13 @@ use std::sync::Arc;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::node_instance::PowerState;
+use kaptain_api::v1alpha1::node_pool::DisruptionReason;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 use kube::core::FinalizerExt;
 
-use super::drifted::Drifted;
-use super::{Activity, Empty, REASON, Strategy, VALIDATION_DELAY, activity, elapsed};
+use super::strategy::{self, Strategy};
+use super::{Activity, REASON, VALIDATION_DELAY, activity, elapsed};
 use crate::controllers::conditions::{INITIALIZED, READY, has_condition, ready_status, true_since};
 use crate::controllers::nomination::FINALIZER;
 use crate::labels::LABEL_NODE_POOL;
@@ -73,8 +74,7 @@ pub(super) fn eligible_since(ni: &NodeInstance, node: &Node) -> Option<Timestamp
 
 pub(super) struct ActivePool<'a> {
     pool: &'a NodePool,
-    empty: Option<Empty>,
-    drifted: Option<Drifted>,
+    strategies: Vec<Strategy>,
 }
 
 pub(super) fn active_pools(pools: &[Arc<NodePool>]) -> HashMap<&str, ActivePool<'_>> {
@@ -83,13 +83,12 @@ pub(super) fn active_pools(pools: &[Arc<NodePool>]) -> HashMap<&str, ActivePool<
         let Some(name) = pool.metadata.name.as_deref() else {
             continue;
         };
-        let policy = ActivePool {
-            pool,
-            empty: Empty::active(pool),
-            drifted: Drifted::active(pool),
-        };
-        if policy.empty.is_some() || policy.drifted.is_some() {
-            active.insert(name, policy);
+        let strategies: Vec<_> = strategy::ORDER
+            .iter()
+            .filter_map(|&reason| Strategy::active(reason, pool))
+            .collect();
+        if !strategies.is_empty() {
+            active.insert(name, ActivePool { pool, strategies });
         }
     }
     active
@@ -99,6 +98,7 @@ pub(super) fn active_pools(pools: &[Arc<NodePool>]) -> HashMap<&str, ActivePool<
 pub(super) struct Candidate<'a> {
     pub ni: &'a NodeInstance,
     pub node: &'a Node,
+    pub node_name: &'a str,
     pub id: &'a str,
     pub idle: Timestamp,
     pub busy: bool,
@@ -109,39 +109,51 @@ pub(super) struct Candidate<'a> {
 impl Candidate<'_> {
     fn validated(
         mut self,
-        strategy: Option<&impl Strategy>,
-        previous: &HashMap<String, Timestamp>,
-        waiting: &mut HashMap<String, Timestamp>,
+        strategy: &Strategy,
+        previous: &Waiting,
+        waiting: &mut Waiting,
         now: Timestamp,
     ) -> Option<Self> {
-        let strategy = strategy?;
         let uid = self.ni.metadata.uid.as_ref()?;
         if !strategy.should_disrupt(&self, now) {
             return None;
         }
-        if let Some(&start) = previous.get(uid)
+        if let Some(&start) = previous
+            .get(&strategy.reason())
+            .and_then(|by_uid| by_uid.get(uid))
             && start >= self.last_activity
         {
             self.validating_since = start;
         }
-        waiting.insert(uid.clone(), self.validating_since);
+        waiting
+            .entry(strategy.reason())
+            .or_default()
+            .insert(uid.clone(), self.validating_since);
         elapsed(self.validating_since, now, VALIDATION_DELAY).then_some(self)
     }
 }
 
-#[derive(Default)]
-pub(super) struct Waiting {
-    pub empty: HashMap<String, Timestamp>,
-    pub drifted: HashMap<String, Timestamp>,
-}
-
+pub(super) type Waiting = HashMap<DisruptionReason, HashMap<String, Timestamp>>;
 pub(super) type ByPool<'a> = HashMap<&'a str, Vec<Candidate<'a>>>;
 
 #[derive(Default)]
 pub(super) struct Selection<'a> {
-    pub empty: ByPool<'a>,
-    pub drifted: ByPool<'a>,
+    candidates: HashMap<DisruptionReason, ByPool<'a>>,
     pub updates: Vec<(&'a NodeInstance, Timestamp)>,
+}
+
+impl<'a> Selection<'a> {
+    pub(super) fn take(&mut self, reason: DisruptionReason) -> ByPool<'a> {
+        self.candidates.remove(&reason).unwrap_or_default()
+    }
+
+    pub(super) fn block_rotations(&mut self, pool: &str) {
+        for (reason, candidates) in &mut self.candidates {
+            if !strategy::independent(*reason) {
+                candidates.remove(pool);
+            }
+        }
+    }
 }
 
 pub(super) struct Snapshot<'a> {
@@ -210,21 +222,11 @@ impl<'a> Snapshot<'a> {
             let Some(candidate) = self.candidate(ni, activity, now) else {
                 continue;
             };
-            if let Some(empty) = candidate.validated(
-                policy.empty.as_ref(),
-                &previous.empty,
-                &mut waiting.empty,
-                now,
-            ) {
-                selection.empty.entry(name).or_default().push(empty);
-            }
-            if let Some(drifted) = candidate.validated(
-                policy.drifted.as_ref(),
-                &previous.drifted,
-                &mut waiting.drifted,
-                now,
-            ) {
-                selection.drifted.entry(name).or_default().push(drifted);
+            for strategy in &policy.strategies {
+                if let Some(validated) = candidate.validated(strategy, &previous, waiting, now) {
+                    let pools = selection.candidates.entry(strategy.reason()).or_default();
+                    pools.entry(name).or_default().push(validated);
+                }
             }
         }
         selection
@@ -252,6 +254,7 @@ impl<'a> Snapshot<'a> {
         let last_activity = idle.max(activity.quiet_since(name));
         Some(Candidate {
             ni,
+            node_name: name,
             node,
             id,
             idle,
