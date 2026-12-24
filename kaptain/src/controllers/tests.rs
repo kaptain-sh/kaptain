@@ -22,7 +22,7 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::networking::v1::ServiceCIDR;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::v1alpha1::{AWSNodeTemplate, NodePool};
 use kube::client::Body;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;
@@ -79,19 +79,19 @@ async fn shared_controllers_watch_the_selected_template_kind() {
     });
     let client = Client::new(service, "default");
     let mut manager = Manager::default();
-    let templates = Api::<ServiceCIDR>::all(client.clone());
+    let templates = Api::<AWSNodeTemplate>::all(client.clone());
     // The disruption controller adds another observer to the same Pod watch.
     manager.observe(&Api::<Pod>::all(client.clone()), |_, _| {});
     register_with_templates(
         &mut manager,
         client,
         templates,
-        Arc::new(ExampleCatalog::default()),
+        Arc::new(crate::providers::aws::test_provider()),
     );
 
     // Hold each initial list open so a duplicate watch produces a duplicate request.
     let mut expected = HashSet::from([
-        "/apis/networking.k8s.io/v1/servicecidrs",
+        "/apis/kaptain.sh/v1alpha1/awsnodetemplates",
         "/apis/kaptain.sh/v1alpha1/nodepools",
         "/apis/kaptain.sh/v1alpha1/nodeinstances",
         "/apis/apps/v1/daemonsets",

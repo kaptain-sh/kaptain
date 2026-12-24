@@ -33,8 +33,8 @@ use tokio::time::{Instant, interval};
 
 use super::submission::{Pending, acknowledge, current_nominations};
 use super::{
-    Activity, Capacity, PlacementMode, PodRequests, Provisioner, Writer, batcher, capacity, pod,
-    selection,
+    Activity, Capacity, PlacementMode, PodRequests, Provisioner, Simulator, Writer, batcher,
+    capacity, pod, selection,
 };
 use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
@@ -42,11 +42,31 @@ use crate::controllers::conditions::{
 };
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::{ATTEMPT, FINALIZER, NOMINATED_PODS};
+use crate::controllers::tests::synced;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::instance_type::InstanceType;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::runtime::{SharedStore, WatchedResource};
 use crate::scheduling::{PlannedNode, PoolView};
+
+pub(in crate::controllers) fn test_simulator(
+    pods: SharedStore<Pod>,
+    nodes: SharedStore<Node>,
+    pools: SharedStore<NodePool>,
+    instances: SharedStore<NodeInstance>,
+    api: Api<NodeInstance>,
+    activity: Activity,
+) -> impl Simulator {
+    Arc::new(Provisioner {
+        pods,
+        nodes,
+        pools,
+        instances,
+        activity,
+        daemon_sets: synced([]),
+        writer: Mutex::new(Writer::new(api)),
+    })
+}
 
 fn unschedulable(name: &str) -> Pod {
     let mut pod: Pod = serde_saphyr::from_str(

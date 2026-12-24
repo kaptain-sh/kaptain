@@ -93,7 +93,8 @@ pub(super) fn remaining(
     Ok(remaining.unwrap_or(0))
 }
 
-// Skip the PDB request if the pool has no free slots.
+// Check before loading PDBs. Planning checks again after simulation because
+// a schedule can close while the controller waits for live cluster data.
 pub(super) fn available(
     pool: &NodePool,
     reason: DisruptionReason,
@@ -132,7 +133,7 @@ fn slots(
     }
 }
 
-pub(super) struct Plan<'a> {
+pub(super) struct Batch<'a> {
     pub records: Vec<DisruptionRecord>,
     pub candidates: Vec<Candidate<'a>>,
     pub started_at: Timestamp,
@@ -144,7 +145,7 @@ pub(super) fn plan<'a>(
     mut records: Vec<DisruptionRecord>,
     mut candidates: Vec<Candidate<'a>>,
     snapshot: &Snapshot<'_>,
-) -> Plan<'a> {
+) -> Batch<'a> {
     let now = Timestamp::now();
     let slots = slots(pool, &reason, &mut records, snapshot, now);
     if slots > 0 && !candidates.is_empty() {
@@ -164,7 +165,7 @@ pub(super) fn plan<'a>(
         reason: reason.clone(),
         started_at: Time(started_at),
     }));
-    Plan {
+    Batch {
         records,
         candidates,
         started_at,

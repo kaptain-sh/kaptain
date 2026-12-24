@@ -12,38 +12,54 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Select one drifted node per scan across eligible pools.
+//! Choose one drifted source per scan and simulate placement without mutating cluster resources.
 
 use std::sync::Arc;
 
+use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use kaptain_api::v1alpha1::NodePool;
-use kube::{Api, Client};
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kube::{Api, Client, ResourceExt};
 
 use super::candidate::ByPool;
 use super::drifted::Drifted;
-use super::workload::EvictionLimits;
-use super::{Candidate, Snapshot, Strategy, budget};
+use super::workload::{self, EvictionLimits};
+use super::{Controller, DisruptionPlan, Snapshot, Strategy, activity, budget};
+use crate::controllers::node_template::NodeTemplate;
+use crate::controllers::provisioning::Simulator;
+use crate::providers::drift::DriftProvider;
 
-pub(super) struct Rotation {
+pub(super) struct Rotation<P: DriftProvider, S> {
     cursor: String,
+    provider: Arc<P>,
+    templates: Api<P::Template>,
     budgets: Api<PodDisruptionBudget>,
+    simulator: S,
 }
 
-impl Rotation {
-    pub(super) fn new(client: Client) -> Self {
+impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Rotation<P, S> {
+    pub(super) fn new(
+        client: Client,
+        templates: Api<P::Template>,
+        provider: Arc<P>,
+        simulator: S,
+    ) -> Self {
         Self {
             cursor: String::new(),
+            provider,
+            templates,
             budgets: Api::all(client),
+            simulator,
         }
     }
 
-    pub(super) async fn next<'a>(
+    pub(super) async fn plan<'a>(
         &mut self,
+        controller: &Controller,
         pools: &'a [Arc<NodePool>],
         snapshot: &Snapshot<'_>,
         mut candidates: ByPool<'a>,
-    ) -> Result<Option<Candidate<'a>>, kube::Error> {
+    ) -> Result<Option<(&'a NodePool, DisruptionPlan<'a>)>, kube::Error> {
         let mut eligible = Vec::new();
         for pool in pools {
             if let Some(name) = pool.metadata.name.as_deref()
@@ -53,19 +69,58 @@ impl Rotation {
                 eligible.extend(nodes.into_iter().map(|node| (pool.as_ref(), node)));
             }
         }
-        if eligible.iter().any(|(_, c)| c.busy) {
+        let limits = if eligible.iter().any(|(_, c)| c.busy) {
             let limits = EvictionLimits::load(&self.budgets).await?;
             limits.filter_candidates(&mut eligible, snapshot.pods);
-        }
-        // Rotate across all eligible nodes, even when the candidate set stays unchanged.
+            Some(limits)
+        } else {
+            None
+        };
+        // Advance even when a workload fails simulation, so other sources get a turn.
         let next = eligible
             .into_iter()
             .min_by_key(|(_, c)| (c.id <= self.cursor.as_str(), c.id));
-        let Some((_, candidate)) = next else {
+        let Some((pool, remove)) = next else {
             return Ok(None);
         };
-        self.cursor = candidate.id.into();
-        Ok(Some(candidate))
+        self.cursor = remove.id.into();
+        if controller.activity.quiet_since(&remove.node.name_any()) > remove.validating_since {
+            return Ok(None);
+        }
+        if !self
+            .fits(controller, pool, snapshot, remove.ni, remove.node, limits)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some((pool, DisruptionPlan::Drifted { remove })))
+    }
+
+    pub(super) async fn fits(
+        &mut self,
+        controller: &Controller,
+        pool: &NodePool,
+        snapshot: &Snapshot<'_>,
+        ni: &NodeInstance,
+        node: &Node,
+        limits: Option<EvictionLimits>,
+    ) -> Result<bool, kube::Error> {
+        let name = node.name_any();
+        if snapshot
+            .pods
+            .iter()
+            .any(|pod| activity::nominated(pod) == Some(name.as_str()))
+        {
+            return Ok(false);
+        }
+        let (drifted, pods) = tokio::try_join!(
+            Drifted::recheck(self.provider.as_ref(), &self.templates, pool, ni, node),
+            workload::load_movable(&controller.pod_api, &name, &self.budgets, limits),
+        )?;
+        let (true, Some(pods)) = (drifted, pods) else {
+            return Ok(false);
+        };
+        Ok(pods.is_empty() || self.simulator.simulate(&name, pods).await)
     }
 }
 

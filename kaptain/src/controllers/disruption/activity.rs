@@ -35,9 +35,10 @@ struct Times {
     synced: Option<Timestamp>,
     last: HashMap<String, Timestamp>,
     nominated: HashMap<String, Timestamp>,
+    draining: HashSet<String>,
 }
 
-fn nominated(pod: &Pod) -> Option<&str> {
+pub(super) fn nominated(pod: &Pod) -> Option<&str> {
     let name = pod.status.as_ref()?.nominated_node_name.as_deref()?;
     (!name.is_empty()
         && pod.metadata.deletion_timestamp.is_none()
@@ -95,6 +96,14 @@ impl Activity {
             .extend(nodes.into_iter().map(|name| (name, now)));
     }
 
+    pub(super) fn retire(&self, node: &str) {
+        self.times().draining.insert(node.to_owned());
+    }
+
+    pub(in crate::controllers) fn draining(&self) -> HashSet<String> {
+        self.times().draining.clone()
+    }
+
     pub(super) fn last(&self, name: &str) -> Option<Timestamp> {
         self.times().last.get(name).copied()
     }
@@ -130,6 +139,7 @@ impl Activity {
             .filter_map(|n| n.metadata.name.as_deref())
             .collect();
         let mut times = self.times();
+        times.draining.retain(|name| names.contains(name.as_str()));
         times.last.retain(|name, _| names.contains(name.as_str()));
         times
             .nominated

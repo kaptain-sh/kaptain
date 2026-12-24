@@ -29,14 +29,9 @@ use crate::controllers::nomination::{active_until, nominated_pods};
 pub(super) enum PlacementMode<'a> {
     #[default]
     Provision,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The drift controller is registered in the next change"
-        )
-    )]
-    Relocate { source: &'a str },
+    Relocate {
+        source: &'a str,
+    },
 }
 
 #[derive(Default)]

@@ -28,7 +28,7 @@ use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::{Resource, ResourceExt};
 
 use super::Controller;
-use super::metadata::NodeUpdate;
+use super::metadata::{NodeUpdate, node_update};
 use crate::controllers::conditions::{
     NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, REQUIREMENTS_CHANGED, REQUIREMENTS_UNRESOLVED,
     STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED, set_condition,
@@ -64,6 +64,27 @@ impl<P: DriftProvider> Controller<P> {
             .await;
         set_drift(check.ni, conditions, status);
     }
+}
+
+/// Recompute against live inputs before retiring a node. Its condition may predate a rollback.
+pub(in crate::controllers) async fn still_drifted<P: DriftProvider>(
+    provider: &P,
+    ni: &NodeInstance,
+    node: &Node,
+    pool: &NodePool,
+    template: &P::Template,
+) -> bool {
+    let pending = node_update(ni, pool, node);
+    let check = DriftCheck {
+        ni,
+        pool: Some(pool),
+        node: Some(node),
+        pending: pending.as_ref(),
+    };
+    matches!(
+        check.evaluate(provider, Some(template)).await,
+        DriftStatus::Changed(..)
+    )
 }
 
 impl DriftCheck<'_> {

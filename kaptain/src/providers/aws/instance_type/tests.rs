@@ -126,7 +126,7 @@ pub(in crate::providers::aws) fn launch_catalog() -> InstanceTypeCatalog {
     }
 }
 
-pub(in crate::providers::aws) fn provider() -> AWSProvider {
+pub(crate) fn provider() -> AWSProvider {
     let config = SdkConfig::builder()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new("us-east-1"))

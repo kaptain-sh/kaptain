@@ -35,6 +35,7 @@ use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, Resource, ResourceExt};
 use thiserror::Error;
 
+pub(super) use self::drift::still_drifted;
 use self::launch::Launch;
 use self::nodes::{LiveList, Registrations};
 use super::conditions::{RELEASED, has_condition};

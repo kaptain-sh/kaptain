@@ -14,7 +14,6 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::Pod;
@@ -26,9 +25,11 @@ use serde_json::Value;
 use super::execution::Reservation;
 use super::*;
 use crate::controllers::nomination::FINALIZER;
+use crate::controllers::provisioning::test_simulator;
 use crate::controllers::tests::synced;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::node::disruption_taints;
+use crate::providers::aws::{AWSProvider, test_provider};
 
 pub(super) fn pool() -> NodePool {
     serde_json::from_value(json!({
@@ -176,7 +177,7 @@ pub(super) fn worker() -> (NodeInstance, Node) {
     (ni, node)
 }
 
-fn marked_node(node: &Node) -> Node {
+pub(super) fn marked_node(node: &Node) -> Node {
     let mut marked = node.clone();
     marked.spec.as_mut().unwrap().taints = Some(disruption_taints(node, true));
     marked
@@ -279,6 +280,23 @@ pub(super) fn controller(
     }
 }
 
+pub(super) fn rotation(
+    c: &Controller,
+    provider: impl Into<Arc<AWSProvider>>,
+) -> Rotation<AWSProvider, impl Simulator> {
+    let provider = provider.into();
+    let simulator = test_simulator(
+        c.pods.clone(),
+        c.nodes.clone(),
+        c.pools.clone(),
+        c.instances.clone(),
+        c.instance_api.clone(),
+        c.activity.clone(),
+    );
+    let client = c.node_api.clone().into_client();
+    Rotation::new(client.clone(), Api::all(client), provider, simulator)
+}
+
 #[tokio::test]
 async fn rejected_node_revalidates_while_the_next_node_uses_the_slot() {
     let (first, node) = worker();
@@ -309,7 +327,7 @@ async fn rejected_node_revalidates_while_the_next_node_uses_the_slot() {
     c.pools = synced([pool()]);
     c.nodes = synced([node, other]);
     c.instances = synced([first, second]);
-    let mut rotation = Rotation::new(c.node_api.clone().into_client());
+    let mut rotation = rotation(&c, test_provider());
     let mut waiting = Waiting::default();
     c.scan(&mut waiting, &mut rotation).await.unwrap();
     for start in waiting.empty.values_mut() {
@@ -357,7 +375,7 @@ async fn late_pod_or_taint_conflict_refunds_the_slot_without_deleting() {
             other => panic!("unexpected request {other:?}"),
         });
         assert_eq!(
-            c.execute(&pool(), &candidate, now).await.unwrap(),
+            c.execute_empty(&pool(), &candidate, now).await.unwrap(),
             Reservation::Refund
         );
         if !conflict {

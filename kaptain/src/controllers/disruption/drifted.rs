@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Select drifted instances in Ready pools.
+//! Select drifted instances and recheck the drift against the current template.
 
+use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodePool;
 use kaptain_api::v1alpha1::node_pool::DisruptionReason;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kube::{Api, Resource};
 
 use super::{Candidate, Strategy};
 use crate::controllers::conditions::{READY, STATUS_TRUE, condition_status, has_condition};
-use crate::providers::drift::DRIFTED;
+use crate::controllers::node_instance::still_drifted;
+use crate::controllers::node_template::NodeTemplate;
+use crate::providers::drift::{DRIFTED, DriftProvider};
 
 pub(super) struct Drifted;
 
@@ -35,5 +39,23 @@ impl Strategy for Drifted {
 
     fn should_disrupt(&self, candidate: &Candidate<'_>, _: Timestamp) -> bool {
         has_condition(candidate.ni, DRIFTED)
+    }
+}
+
+impl Drifted {
+    pub(super) async fn recheck<P: DriftProvider<Template: NodeTemplate>>(
+        provider: &P,
+        templates: &Api<P::Template>,
+        pool: &NodePool,
+        ni: &NodeInstance,
+        node: &Node,
+    ) -> Result<bool, kube::Error> {
+        let Some(template) = templates.get_opt(&pool.spec.template_ref.name).await? else {
+            return Ok(false);
+        };
+        Ok(template.meta().deletion_timestamp.is_none()
+            && condition_status(template.conditions(), READY, template.meta().generation)
+                == STATUS_TRUE
+            && still_drifted(provider, ni, node, pool, &template).await)
     }
 }

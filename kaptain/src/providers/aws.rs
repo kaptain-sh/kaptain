@@ -200,4 +200,6 @@ impl AWSProvider {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use instance_type::tests::provider as test_provider;
+#[cfg(test)]
 pub(crate) use tests::drift_fixture;

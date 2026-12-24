@@ -18,9 +18,53 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
+use k8s_openapi::jiff::Timestamp;
 
-use super::Capacity;
+use super::{Capacity, PlacementMode, PodRequests, Provisioner, selection};
 use crate::model::pod::bound;
+
+pub(in crate::controllers) trait Simulator: Send + 'static {
+    /// True only if all workloads can move to other Ready nodes.
+    fn simulate(&mut self, source: &str, workloads: Vec<Pod>) -> impl Future<Output = bool> + Send;
+}
+
+impl Simulator for Arc<Provisioner> {
+    async fn simulate(&mut self, source: &str, mut workloads: Vec<Pod>) -> bool {
+        for pod in &mut workloads {
+            // The bound node is the old scheduler decision, not a placement constraint.
+            let Some(spec) = &mut pod.spec else {
+                return false;
+            };
+            spec.node_name = None;
+        }
+        let Some(instances) = self.instances().await else {
+            return false;
+        };
+        let now = Timestamp::now();
+        let mut selection = selection::reservations(&instances, now);
+        if workloads.iter().any(|pod| selection.has_nomination(pod)) {
+            return false;
+        }
+        let Ok(store) = self.pods.ready().await else {
+            return false;
+        };
+        let pods = store.state();
+        selection.mode = PlacementMode::Relocate { source };
+        selection.pods = &pods;
+        selection.pending = workloads.iter().collect();
+        let Some((_, _, placement)) = self
+            .schedule(&selection, &instances, now, &mut PodRequests::default())
+            .await
+        else {
+            return false;
+        };
+        if placement.ready != workloads.len() {
+            return false;
+        }
+        self.activity.nominate(placement.ready_nodes);
+        true
+    }
+}
 
 impl Capacity {
     // Earlier drains have first claim on Ready nodes. A partial placement
