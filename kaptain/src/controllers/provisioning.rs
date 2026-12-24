@@ -33,7 +33,8 @@ use kube::{Api, Client};
 use tokio::sync::{Mutex, mpsc};
 
 use self::capacity::{Capacity, PodRequests};
-pub(super) use self::relocation::Simulator;
+use self::relocation::Scheduler;
+pub(super) use self::relocation::{ReplacementWriter, Simulator};
 use self::selection::PlacementMode;
 use self::submission::Writer;
 use super::disruption::Activity;
@@ -61,7 +62,7 @@ pub(super) fn register<C: InstanceCatalog>(
     catalog: Arc<C>,
     templates: SharedStore<C::Template>,
     activity: Activity,
-) -> impl Simulator {
+) -> impl Simulator + ReplacementWriter {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let api = Api::all(kube_client.clone());
     let provisioner = Arc::new(Provisioner {
@@ -73,9 +74,12 @@ pub(super) fn register<C: InstanceCatalog>(
         activity,
         writer: Mutex::new(Writer::new(api)),
     });
-    let candidates = CandidateResolver::new(catalog, templates);
+    let candidates = CandidateResolver::new(catalog.clone(), templates.clone());
     manager.add(run(rx, provisioner.clone(), candidates));
-    provisioner
+    Scheduler {
+        resolver: CandidateResolver::new(catalog, templates),
+        provisioner,
+    }
 }
 
 impl Provisioner {

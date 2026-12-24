@@ -15,6 +15,7 @@
 //! Reserve in NodePool status first. A failed or interrupted attempt is reversible until DELETE.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
@@ -27,19 +28,22 @@ use serde_json::json;
 
 use self::Reservation::{Keep, Refund};
 use super::budget::Batch;
-use super::candidate::{Candidate, Snapshot, eligible_since, id, owned_by};
+use super::candidate::{ByPool, Candidate, Snapshot, eligible_since, id, owned_by};
 use super::drifted::Drifted;
 use super::{
     Controller, DisruptionPlan, Empty, REASON, Rotation, Strategy, Waiting, budget, elapsed,
     history,
 };
+use crate::controllers::conditions::{FAILED, READY, RELEASED, has_condition};
 use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::patch_node;
-use crate::controllers::provisioning::Simulator;
+use crate::controllers::provisioning::{ReplacementWriter, Simulator};
 use crate::model::node::{disrupting, disruption_taints, provider_id};
 use crate::model::pod::bound;
 use crate::providers::drift::{DRIFTED, DriftProvider};
 
+pub(super) const REPLACEMENTS: &str = "kaptain.sh/disruption-replacements";
+const REPLACEMENT_TIMEOUT: Duration = Duration::from_mins(45);
 const CANCELLED: &str = "kaptain.sh/cancelled-disruption";
 const EMPTY: &str = "Empty";
 const RESERVATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,7 +81,10 @@ impl Controller {
         snapshot: &Snapshot<'_>,
         plan: DisruptionPlan<'_>,
         waiting: &mut Waiting,
-        rotation: &mut Rotation<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+        rotation: &mut Rotation<
+            impl DriftProvider<Template: NodeTemplate>,
+            impl Simulator + ReplacementWriter,
+        >,
     ) -> Result<(), kube::Error> {
         match plan {
             DisruptionPlan::Empty { remove } => {
@@ -88,7 +95,7 @@ impl Controller {
                         .await?;
                 }
             }
-            DisruptionPlan::Drifted { remove } => {
+            DisruptionPlan::Drifted { remove, create } => {
                 let batch = budget::plan(
                     pool,
                     Drifted::REASON,
@@ -104,27 +111,123 @@ impl Controller {
                 let Some(updated) = self.reserve(pool, &batch.records).await? else {
                     return Ok(());
                 };
-                let name = candidate.node.name_any();
-                self.mark(candidate.node, Some(DRIFTED)).await?;
-                let checked_at = Timestamp::now();
-                let node = self.node_api.get(&name).await?;
-                if node.uid() == candidate.node.uid()
-                    && marked(&node, DRIFTED)
-                    && disrupting(&node)
-                    && self.activity.quiet_since(&name) <= candidate.validating_since
-                    && rotation
-                        .fits(self, &updated, snapshot, candidate.ni, &node, None)
-                        .await?
-                    && self
-                        .commit_rotation(&updated, candidate.ni, &node, checked_at)
-                        .await?
+                let names = create
+                    .iter()
+                    .map(ResourceExt::name_any)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                self.mark(candidate.node, Some(DRIFTED), Some(&names))
+                    .await?;
+                if create.is_empty() {
+                    // Recheck after tainting, without waiting for another scan.
+                    self.resume(rotation, &updated, snapshot, record, candidate.ni)
+                        .await?;
+                } else if rotation
+                    .scheduler
+                    .submit_replacements(&candidate.node.name_any(), create)
+                    .await
                 {
-                    return Ok(());
+                    tracing::info!(
+                        instance = candidate.ni.name_any(),
+                        replacements = names,
+                        "Started drift rotation"
+                    );
+                } else {
+                    self.cancel_rotation(&updated, snapshot, record).await?;
                 }
-                self.cancel_rotation(&updated, snapshot, record).await?;
             }
         }
         Ok(())
+    }
+
+    // Resume in-flight work independently. A pool awaiting capacity must not
+    // prevent other pools from starting or finishing their own rotations.
+    pub(super) async fn resume_rotations(
+        &self,
+        rotation: &mut Rotation<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+        pools: &[Arc<NodePool>],
+        snapshot: &Snapshot<'_>,
+        candidates: &mut ByPool<'_>,
+    ) -> HashSet<String> {
+        let mut changed = HashSet::new();
+        for pool in pools {
+            for record in history(pool).iter().filter(|r| r.reason == Drifted::REASON) {
+                let Some(instance) = snapshot.instances.get(record.provider_id.as_str()) else {
+                    continue;
+                };
+                let name = pool.name_any();
+                candidates.remove(name.as_str());
+                let Some(ni) = instance else { continue };
+                if ni.metadata.deletion_timestamp.is_some() || !owned_by(pool, ni) {
+                    continue;
+                }
+                match self.resume(rotation, pool, snapshot, record, ni).await {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => tracing::warn!(pool = name, %error, "Drift rotation deferred"),
+                }
+                changed.insert(name);
+                break;
+            }
+        }
+        changed
+    }
+
+    async fn resume(
+        &self,
+        rotation: &mut Rotation<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+        pool: &NodePool,
+        snapshot: &Snapshot<'_>,
+        record: &DisruptionRecord,
+        ni: &NodeInstance,
+    ) -> Result<bool, kube::Error> {
+        let now = Timestamp::now();
+        let node = match ni.status.as_ref().and_then(|s| s.node_name.as_deref()) {
+            Some(name) => self.node_api.get_opt(name).await?,
+            None => None,
+        };
+        let Some(node) = node
+            .as_ref()
+            .filter(|n| marked(n, DRIFTED) && disrupting(n))
+        else {
+            if !elapsed(record.started_at.0, now, RESERVATION_TIMEOUT) {
+                return Ok(false);
+            }
+            return self.cancel_rotation(pool, snapshot, record).await;
+        };
+        let Some(names) = node.annotations().get(REPLACEMENTS) else {
+            return self.cancel_rotation(pool, snapshot, record).await;
+        };
+        if elapsed(record.started_at.0, now, REPLACEMENT_TIMEOUT)
+            || Drifted::active(pool).is_none()
+            || !budget::available(pool, Drifted::REASON, snapshot, Some(record))
+            || !has_condition(ni, DRIFTED)
+            || eligible_since(ni, node).is_none()
+        {
+            return self.cancel_rotation(pool, snapshot, record).await;
+        }
+        match replacements(self, names).await? {
+            Progress::Waiting => return Ok(false),
+            Progress::Failed => return self.cancel_rotation(pool, snapshot, record).await,
+            Progress::Ready => {}
+        }
+        // A restart or relist resets the quiet period, not the persisted plan.
+        if !elapsed(
+            self.activity.quiet_since(&node.name_any()),
+            now,
+            super::VALIDATION_DELAY,
+        ) {
+            return Ok(false);
+        }
+        let plan = rotation
+            .simulate(self, pool, snapshot, ni, node, None)
+            .await?;
+        if plan.is_some_and(|requests| requests.is_empty())
+            && self.commit_rotation(pool, ni, node, now).await?
+        {
+            return Ok(true);
+        }
+        self.cancel_rotation(pool, snapshot, record).await
     }
 
     // A conflicting writer must recompute from the winning pool status.
@@ -173,9 +276,14 @@ impl Controller {
             && self.pools.ready().await.is_ok()
     }
 
-    async fn mark(&self, node: &Node, reason: Option<&str>) -> Result<(), kube::Error> {
+    async fn mark(
+        &self,
+        node: &Node,
+        reason: Option<&str>,
+        replacements: Option<&str>,
+    ) -> Result<(), kube::Error> {
         let changes = json!({
-            "metadata": {"annotations": {REASON: reason}},
+            "metadata": {"annotations": {REASON: reason, REPLACEMENTS: replacements}},
             "spec": {"taints": disruption_taints(node, reason.is_some())}
         });
         patch_node(&self.node_api, node, changes).await
@@ -186,7 +294,7 @@ impl Controller {
             && provider_id(node) == Some(id)
             && (marked(node, EMPTY) || marked(node, DRIFTED))
         {
-            self.mark(node, None).await?;
+            self.mark(node, None, None).await?;
         }
         Ok(Refund)
     }
@@ -237,7 +345,7 @@ impl Controller {
         if cancelled() {
             return Ok(Refund);
         }
-        match self.mark(candidate.node, Some(EMPTY)).await {
+        match self.mark(candidate.node, Some(EMPTY), None).await {
             Ok(()) => {}
             Err(kube::Error::Api(status)) if status.is_conflict() || status.is_not_found() => {
                 return Ok(Refund);
@@ -297,6 +405,7 @@ impl Controller {
         )?;
         if current.resource_version() != pool.resource_version()
             || !still_valid(ni, node, &live, &source, DRIFTED)
+            || source.annotations().get(REPLACEMENTS) != node.annotations().get(REPLACEMENTS)
             || self.activity.quiet_since(&name) > checked_at
             || !self.caches_ready().await
         {
@@ -318,13 +427,18 @@ impl Controller {
         pool: &NodePool,
         snapshot: &Snapshot<'_>,
         record: &DisruptionRecord,
-    ) -> Result<(), kube::Error> {
+    ) -> Result<bool, kube::Error> {
         if self.cancel(pool, snapshot, record).await? == Refund {
             let mut remaining = history(pool).to_vec();
             remaining.retain(|r| r != record);
             self.save(pool, &remaining).await?;
+            tracing::info!(
+                pool = pool.name_any(),
+                provider_id = record.provider_id,
+                "Cancelled drift rotation"
+            );
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn delete(&self, ni: &NodeInstance) -> Result<(), kube::Error> {
@@ -356,7 +470,7 @@ impl Controller {
         snapshot: &Snapshot<'_>,
         record: &DisruptionRecord,
     ) -> Result<Reservation, kube::Error> {
-        if !matches!(record.reason, Empty::REASON | Drifted::REASON)
+        if record.reason != Empty::REASON
             || !elapsed(record.started_at.0, Timestamp::now(), RESERVATION_TIMEOUT)
         {
             return Ok(Keep);
@@ -426,4 +540,43 @@ impl Controller {
         }
         Ok(Refund)
     }
+}
+
+enum Progress {
+    Waiting,
+    Ready,
+    Failed,
+}
+
+async fn replacements(controller: &Controller, names: &str) -> Result<Progress, kube::Error> {
+    let mut progress = Progress::Ready;
+    let mut destinations = HashSet::new();
+    for name in names.split(',').filter(|name| !name.is_empty()) {
+        let Some(ni) = controller.instance_api.get_opt(name).await? else {
+            return Ok(Progress::Failed);
+        };
+        if ni.metadata.deletion_timestamp.is_some()
+            || [FAILED, RELEASED, DRIFTED]
+                .into_iter()
+                .any(|kind| has_condition(&ni, kind))
+        {
+            return Ok(Progress::Failed);
+        }
+        if !has_condition(&ni, READY) {
+            progress = Progress::Waiting;
+            continue;
+        }
+        let Some(name) = ni.status.as_ref().and_then(|s| s.node_name.as_ref()) else {
+            return Ok(Progress::Failed);
+        };
+        let Some(node) = controller.node_api.get_opt(name).await? else {
+            return Ok(Progress::Failed);
+        };
+        if eligible_since(&ni, &node).is_none() || disrupting(&node) {
+            return Ok(Progress::Failed);
+        }
+        destinations.insert(name.clone());
+    }
+    controller.activity.nominate(destinations);
+    Ok(progress)
 }

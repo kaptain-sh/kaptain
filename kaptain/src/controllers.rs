@@ -84,7 +84,7 @@ fn register_with_templates<
 ) {
     let activity = disruption::Activity::default();
     let templates = manager.store(&template_api);
-    let simulator = provisioning::register(
+    let scheduler = provisioning::register(
         manager,
         kube_client.clone(),
         catalog.clone(),
@@ -96,7 +96,7 @@ fn register_with_templates<
         kube_client.clone(),
         template_api.clone(),
         catalog,
-        simulator,
+        scheduler,
         activity,
     );
     node_pool::register(manager, kube_client, template_api);

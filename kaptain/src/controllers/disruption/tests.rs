@@ -17,6 +17,7 @@ use std::convert::Infallible;
 
 use http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::Pod;
+use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kube::client::Body;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;
@@ -24,6 +25,7 @@ use serde_json::Value;
 
 use super::execution::Reservation;
 use super::*;
+use crate::controllers::instance_type::CandidateResolver;
 use crate::controllers::nomination::FINALIZER;
 use crate::controllers::provisioning::test_simulator;
 use crate::controllers::tests::synced;
@@ -283,9 +285,11 @@ pub(super) fn controller(
 pub(super) fn rotation(
     c: &Controller,
     provider: impl Into<Arc<AWSProvider>>,
-) -> Rotation<AWSProvider, impl Simulator> {
+    template: Option<AWSNodeTemplate>,
+) -> Rotation<AWSProvider, impl Simulator + ReplacementWriter> {
     let provider = provider.into();
-    let simulator = test_simulator(
+    let scheduler = test_simulator(
+        CandidateResolver::new(provider.clone(), synced(template)),
         c.pods.clone(),
         c.nodes.clone(),
         c.pools.clone(),
@@ -294,7 +298,7 @@ pub(super) fn rotation(
         c.activity.clone(),
     );
     let client = c.node_api.clone().into_client();
-    Rotation::new(client.clone(), Api::all(client), provider, simulator)
+    Rotation::new(client.clone(), Api::all(client), provider, scheduler)
 }
 
 #[tokio::test]
@@ -327,7 +331,7 @@ async fn rejected_node_revalidates_while_the_next_node_uses_the_slot() {
     c.pools = synced([pool()]);
     c.nodes = synced([node, other]);
     c.instances = synced([first, second]);
-    let mut rotation = rotation(&c, test_provider());
+    let mut rotation = rotation(&c, test_provider(), None);
     let mut waiting = Waiting::default();
     c.scan(&mut waiting, &mut rotation).await.unwrap();
     for start in waiting.empty.values_mut() {

@@ -64,6 +64,12 @@ impl PoolResources {
         self.memory_bytes = self.memory_bytes.saturating_add(machine.memory_bytes);
     }
 
+    pub(in crate::controllers) fn within(self, limits: &PoolLimits) -> Result<bool, PoolError> {
+        Ok(limits.nodes.is_none_or(|max| self.nodes <= max)
+            && remaining(limits.cpu.as_ref(), RESOURCE_CPU, self.cpu_millis)? >= 0
+            && remaining(limits.memory.as_ref(), RESOURCE_MEMORY, self.memory_bytes)? >= 0)
+    }
+
     pub(in crate::controllers) fn remaining(
         self,
         limits: Option<&PoolLimits>,
@@ -75,8 +81,8 @@ impl PoolResources {
                 .and_then(|l| l.nodes)
                 .unwrap_or(u32::MAX)
                 .saturating_sub(self.nodes),
-            cores: remaining(cpu, RESOURCE_CPU, self.cpu_millis)? / 1000,
-            memory_mib: remaining(memory, RESOURCE_MEMORY, self.memory_bytes)? >> 20,
+            cores: remaining(cpu, RESOURCE_CPU, self.cpu_millis)?.max(0) / 1000,
+            memory_mib: remaining(memory, RESOURCE_MEMORY, self.memory_bytes)?.max(0) >> 20,
         })
     }
 }
@@ -100,5 +106,5 @@ fn remaining(
         .clamp(BigDecimal::from(0), BigDecimal::from(i64::MAX))
         .to_i64()
         .expect("clamped quantity fits in i64");
-    Ok(limit.saturating_sub(used).max(0))
+    Ok(limit - used)
 }

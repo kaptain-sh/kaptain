@@ -23,7 +23,7 @@ use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::node_instance::PowerState;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance, NodePool};
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher::Event;
 use kube::runtime::{reflector, watcher};
@@ -31,14 +31,15 @@ use kube::{Api, Client, ResourceExt};
 use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio::time::{Instant, interval};
 
-use super::submission::{Pending, acknowledge, current_nominations};
+use super::submission::{Pending, acknowledge, build, current_nominations};
 use super::{
-    Activity, Capacity, PlacementMode, PodRequests, Provisioner, Simulator, Writer, batcher,
-    capacity, pod, selection,
+    Activity, CandidateResolver, Capacity, InstanceCatalog, PlacementMode, PodRequests,
+    Provisioner, ReplacementWriter, Scheduler, Simulator, Writer, batcher, capacity, pod,
+    selection,
 };
 use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
-    FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition,
+    FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition, set_ready,
 };
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::{ATTEMPT, FINALIZER, NOMINATED_PODS};
@@ -49,23 +50,27 @@ use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::runtime::{SharedStore, WatchedResource};
 use crate::scheduling::{PlannedNode, PoolView};
 
-pub(in crate::controllers) fn test_simulator(
+pub(in crate::controllers) fn test_simulator<C: InstanceCatalog>(
+    resolver: CandidateResolver<C>,
     pods: SharedStore<Pod>,
     nodes: SharedStore<Node>,
     pools: SharedStore<NodePool>,
     instances: SharedStore<NodeInstance>,
     api: Api<NodeInstance>,
     activity: Activity,
-) -> impl Simulator {
-    Arc::new(Provisioner {
-        pods,
-        nodes,
-        pools,
-        instances,
-        activity,
-        daemon_sets: synced([]),
-        writer: Mutex::new(Writer::new(api)),
-    })
+) -> impl Simulator + ReplacementWriter {
+    Scheduler {
+        resolver,
+        provisioner: Arc::new(Provisioner {
+            pods,
+            nodes,
+            pools,
+            instances,
+            activity,
+            daemon_sets: synced([]),
+            writer: Mutex::new(Writer::new(api)),
+        }),
+    }
 }
 
 fn unschedulable(name: &str) -> Pod {
@@ -797,6 +802,65 @@ async fn relocation_requires_room_for_every_draining_workload() {
         .unwrap()
         .insert(RESOURCE_CPU.into(), 100);
     assert!(capacity.reserve_draining(&nodes, &pods).await.is_none());
+}
+
+#[tokio::test]
+async fn provisioning_and_rotation_share_the_last_slot_before_the_watch_catches_up() {
+    let mut pool: NodePool = serde_saphyr::from_str(
+        "metadata: {name: workers, uid: pool, generation: 1}\nspec:\n  templateRef: {kind: AWSNodeTemplate, name: default}",
+    ).unwrap();
+    set_ready(
+        &mut pool.status.get_or_insert_default().conditions,
+        STATUS_TRUE,
+        String::new(),
+        1,
+        &Time(Timestamp::UNIX_EPOCH),
+    );
+    let pending = unschedulable("pending");
+    let mut bound = unschedulable("bound");
+    bound.spec.as_mut().unwrap().node_name = Some("source".into());
+    for (limit, rotation_first) in [
+        ("nodes: 1", true),
+        ("nodes: 1", false),
+        ("cpu: '1'", false),
+        ("memory: 1Gi", false),
+    ] {
+        pool.spec.limits = Some(serde_saphyr::from_str(limit).unwrap());
+        let pools = [PoolView {
+            pool: &pool,
+            types: &[InstanceType::test_machine()],
+            budget: Default::default(),
+            indices: &[(0, 0)],
+            index: &OnceCell::new(),
+            overhead: None,
+        }];
+        let plans = [PlannedNode::single_pod(pools[0], &pending)];
+        let replacement = build(&plans[0], &pools, "default/bound".into(), |_| false);
+        let service = tower::service_fn(|request: http::Request<kube::client::Body>| {
+            std::future::ready(Ok::<_, std::convert::Infallible>(http::Response::new(
+                request.into_body(),
+            )))
+        });
+        let mut provisioner = Provisioner {
+            pods: synced([pending.clone(), bound.clone()]),
+            nodes: synced([]),
+            instances: synced([]),
+            pools: synced([pool.clone()]),
+            daemon_sets: synced([]),
+            activity: Activity::default(),
+            writer: Mutex::new(Writer::new(Api::all(Client::new(service, "default")))),
+        };
+        let replace =
+            provisioner.submit_replacements::<AWSNodeTemplate>("source", vec![replacement]);
+        let provision = provisioner.submit(&plans, &pools);
+        let accepted = if rotation_first {
+            tokio::join!(biased; replace, provision).0
+        } else {
+            tokio::join!(biased; provision, replace).1
+        };
+        assert_eq!(accepted, rotation_first);
+        assert_eq!(provisioner.writer.get_mut().pending.len(), 1);
+    }
 }
 
 #[test]

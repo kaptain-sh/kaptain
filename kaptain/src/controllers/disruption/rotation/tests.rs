@@ -12,18 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use http::Method;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
 use serde_json::json;
 
+use super::super::candidate::id;
+use super::super::execution::REPLACEMENTS;
 use super::super::tests::{controller, marked_node, pool, rotation, worker};
-use super::super::{Activity, REASON, VALIDATION_DELAY, Waiting, active_pools};
+use super::super::{Activity, REASON, VALIDATION_DELAY, Waiting, active_pools, history};
 use super::*;
-use crate::controllers::conditions::{STATUS_TRUE, set_condition, set_ready};
+use crate::controllers::conditions::{FAILED, STATUS_TRUE, set_condition, set_ready};
+use crate::controllers::nomination::NOMINATED_PODS;
 use crate::controllers::tests::synced;
+use crate::model::node::disrupting;
 use crate::providers::aws::{AWSProvider, drift_fixture, test_provider};
 use crate::providers::drift::DRIFTED;
 
@@ -181,15 +188,23 @@ fn empty_and_drifted_keep_independent_validation_times() {
 #[tokio::test]
 async fn planning_a_drifted_source_only_reads_cluster_state() {
     let (ni, node, provider, template) = source();
-    let c = controller(move |method, path, _| match (method, path) {
-        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(template)),
-        (Method::GET, "/api/v1/pods") => Ok(json!({"items":[]})),
+    let live_template = template.clone();
+    let mut c = controller(move |method, path, _| match (method, path) {
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => {
+            Ok(json!(live_template))
+        }
+        (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
+        (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
         other => panic!("unexpected request {other:?}"),
     });
+    c.pools = synced([ready_pool()]);
+    c.nodes = synced([node.clone()]);
+    c.pods = synced([workload()]);
     let pools = [Arc::new(ready_pool())];
     let nodes = [Arc::new(node)];
     let instances = [Arc::new(ni)];
-    let snapshot = Snapshot::new(&instances, &nodes, &[]);
+    let pods = [Arc::new(workload())];
+    let snapshot = Snapshot::new(&instances, &nodes, &pods);
     let active = active_pools(&pools);
     let mut waiting = Waiting::default();
     let now = Timestamp::now();
@@ -197,8 +212,8 @@ async fn planning_a_drifted_source_only_reads_cluster_state() {
     let candidates = snapshot
         .select(&active, &c.activity, &mut waiting, now + VALIDATION_DELAY)
         .drifted;
-    let mut rotation = rotation(&c, provider);
-    let Some((_, DisruptionPlan::Drifted { remove })) = rotation
+    let mut rotation = rotation(&c, provider, Some(template));
+    let Some((_, DisruptionPlan::Drifted { remove, create })) = rotation
         .plan(&c, &pools, &snapshot, candidates)
         .await
         .unwrap()
@@ -206,6 +221,8 @@ async fn planning_a_drifted_source_only_reads_cluster_state() {
         panic!("expected a drift plan");
     };
     assert_eq!(remove.ni.name_any(), "worker");
+    assert_eq!(create.len(), 1);
+    assert_eq!(create[0].annotations()[NOMINATED_PODS], "default/api");
 }
 
 #[tokio::test]
@@ -222,9 +239,30 @@ async fn exhausted_budget_skips_pdb_lookup() {
         .drifted
         .insert(ni.uid().unwrap(), Timestamp::now() - VALIDATION_DELAY);
     c.instances = synced([ni]);
-    let mut rotation = rotation(&c, test_provider());
+    let mut rotation = rotation(&c, test_provider(), None);
     c.scan(&mut waiting, &mut rotation).await.unwrap();
     assert_eq!(waiting.drifted.len(), 1);
+}
+
+#[tokio::test]
+async fn simulation_excludes_the_source_and_rejects_partial_placement() {
+    let (_, _, provider, template) = source();
+    let mut c = controller(|_, _, _| panic!("simulation must not write"));
+    c.pools = synced([ready_pool()]);
+    c.nodes = synced([destination("node")]);
+    let mut simulator = rotation(&c, provider, Some(template)).scheduler;
+    let plan = simulator.simulate("node", vec![workload()]).await.unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].annotations()[NOMINATED_PODS], "default/api");
+    let mut blocked = workload();
+    blocked.spec.as_mut().unwrap().node_selector =
+        Some([("missing".into(), "label".into())].into());
+    assert!(
+        simulator
+            .simulate("node", vec![workload(), blocked])
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -232,64 +270,251 @@ async fn draining_pods_take_capacity_before_the_next_rotation() {
     let mut c = controller(|_, _, _| panic!("simulation must not write"));
     c.nodes = synced([destination("other")]);
     c.pods = synced([workload()]);
-    let mut simulator = rotation(&c, test_provider()).simulator;
+    let mut simulator = rotation(&c, test_provider(), None).scheduler;
     let mut next = workload();
     next.metadata.name = Some("next".into());
     next.spec.as_mut().unwrap().node_name = Some("second".into());
     next.spec.as_mut().unwrap().containers[0].resources =
         Some(serde_json::from_value(json!({"requests":{"cpu":"2"}})).unwrap());
-    assert!(simulator.simulate("second", vec![next.clone()]).await);
+    assert!(
+        simulator
+            .simulate("second", vec![next.clone()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     c.activity.retire("node");
-    assert!(!simulator.simulate("second", vec![next]).await);
+    assert!(simulator.simulate("second", vec![next]).await.is_none());
 }
 
 #[tokio::test]
-async fn retire_only_when_other_ready_nodes_can_take_the_workload() {
-    for fits in [false, true] {
-        let (ni, node, provider, template) = source();
-        let instance = ni.clone();
-        let mut marked = marked_node(&node);
-        marked
-            .annotations_mut()
-            .insert(REASON.into(), DRIFTED.into());
-        let (tx, mut deletes) = tokio::sync::mpsc::unbounded_channel();
-        let mut c = controller(move |method, path, body| match (method, path) {
-            (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => {
-                Ok(json!(template))
+async fn interrupted_rotation_waits_for_the_replacement_or_refunds_a_failed_launch() {
+    let (ni, node) = drifted_worker();
+    let mut node = marked_node(&node);
+    node.annotations_mut().insert(REASON.into(), DRIFTED.into());
+    node.annotations_mut()
+        .insert(REPLACEMENTS.into(), "new".into());
+    let mut pool = ready_pool();
+    let record = DisruptionRecord {
+        provider_id: id(&ni).unwrap().into(),
+        reason: Drifted::REASON,
+        started_at: Time(Timestamp::now()),
+    };
+    pool.status
+        .as_mut()
+        .unwrap()
+        .disruptions
+        .push(record.clone());
+    // A deleting instance in another pool must not block this reservation.
+    let mut other = ready_pool();
+    other.metadata.name = Some("other".into());
+    other.metadata.uid = Some("other".into());
+    let mut draining = ni.clone();
+    draining.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
+    draining.metadata.owner_references.as_mut().unwrap()[0].uid = "other".into();
+    draining.status.as_mut().unwrap().provider_id = Some("example:///draining".into());
+    other
+        .status
+        .as_mut()
+        .unwrap()
+        .disruptions
+        .push(DisruptionRecord {
+            provider_id: id(&draining).unwrap().into(),
+            ..record.clone()
+        });
+    let pools = [Arc::new(other), Arc::new(pool)];
+    let instances = [Arc::new(draining), Arc::new(ni.clone())];
+    let snapshot = Snapshot::new(&instances, &[], &[]);
+    let provider = Arc::new(test_provider());
+    for failed in [false, true] {
+        let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
+        let mut replacement = ni.clone();
+        replacement.status = None;
+        if failed {
+            set_condition(
+                &mut replacement.status.get_or_insert_default().conditions,
+                FAILED,
+                STATUS_TRUE,
+                "Failed",
+                String::new(),
+                1,
+                &Time(Timestamp::UNIX_EPOCH),
+            );
+        }
+        let source = ni.clone();
+        let node = node.clone();
+        let c = controller(move |method, path, patch| match (method, path) {
+            (Method::GET, "/api/v1/nodes/node") => Ok(json!(node)),
+            (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/new") => Ok(json!(replacement)),
+            (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => {
+                let mut updated = json!(source);
+                updated["metadata"]["annotations"] = patch["metadata"]["annotations"].clone();
+                Ok(updated)
             }
-            (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
-            (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
-            (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") if fits => {
-                let mut pool = json!(ready_pool());
-                pool["status"]["disruptions"] = body["status"]["disruptions"].clone();
-                Ok(pool)
+            (Method::PATCH, "/api/v1/nodes/node") => {
+                tx.send(patch["metadata"]["annotations"][REASON].clone())
+                    .unwrap();
+                Ok(json!(node))
             }
-            (Method::PATCH, "/api/v1/nodes/node") if fits => Ok(json!(marked)),
-            (Method::GET, "/api/v1/nodes/node") => Ok(json!(marked)),
-            (Method::GET, "/apis/kaptain.sh/v1alpha1/nodepools/workers") => Ok(json!(ready_pool())),
-            (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(json!(instance)),
-            (Method::DELETE, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => {
-                tx.send(body["preconditions"].clone()).unwrap();
-                Ok(json!(instance))
+            (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
+                tx.send(patch["status"]["disruptions"].clone()).unwrap();
+                Ok(json!(ready_pool()))
             }
             other => panic!("unexpected request {other:?}"),
         });
-        c.pools = synced([ready_pool()]);
-        c.nodes = synced(std::iter::once(node).chain(fits.then(|| destination("other"))));
-        c.pods = synced([workload()]);
-        c.instances = synced([ni.clone()]);
-        let mut rotation = rotation(&c, provider);
-        let mut waiting = Waiting::default();
-        waiting
-            .drifted
-            .insert(ni.uid().unwrap(), Timestamp::now() - VALIDATION_DELAY);
-        c.scan(&mut waiting, &mut rotation).await.unwrap();
-        if fits {
-            assert_eq!(
-                deletes.try_recv().unwrap(),
-                json!({"uid":ni.uid(),"resourceVersion":ni.resource_version()})
-            );
+        let mut rotation = rotation(&c, provider.clone(), None);
+        assert_eq!(
+            c.resume_rotations(&mut rotation, &pools, &snapshot, &mut HashMap::new())
+                .await
+                .contains("workers"),
+            failed
+        );
+        if failed {
+            assert!(writes.try_recv().unwrap().is_null());
+            assert_eq!(writes.try_recv().unwrap(), json!([]));
         }
-        assert!(deletes.try_recv().is_err());
+        assert!(writes.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn retire_in_one_scan_when_existing_nodes_fit_all_workloads() {
+    let (ni, node, provider, template) = source();
+    assert_retired(ni, node, ready_pool(), Arc::new(provider), template, None).await;
+}
+
+#[tokio::test]
+async fn reserve_before_create_then_delete_only_the_source_after_revalidation() {
+    let (ni, node, provider, template) = source();
+    let live_template = template.clone();
+    let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
+    let mut c = controller(move |method, path, body| match (method, path) {
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => {
+            Ok(json!(live_template))
+        }
+        (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
+        (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
+        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
+            let mut saved = json!(ready_pool());
+            saved["status"]["disruptions"] = body["status"]["disruptions"].clone();
+            tx.send(saved.clone()).unwrap();
+            Ok(saved)
+        }
+        (Method::PATCH, "/api/v1/nodes/node") => {
+            let mut marked = json!(worker().1);
+            marked["spec"]["taints"] = body["spec"]["taints"].clone();
+            marked["metadata"]["annotations"] = body["metadata"]["annotations"].clone();
+            tx.send(marked.clone()).unwrap();
+            Ok(marked)
+        }
+        (Method::POST, "/apis/kaptain.sh/v1alpha1/nodeinstances") => {
+            tx.send(body.clone()).unwrap();
+            Ok(body)
+        }
+        other => panic!("unexpected request {other:?}"),
+    });
+    c.pools = synced([ready_pool()]);
+    c.nodes = synced([node]);
+    c.pods = synced([workload()]);
+    c.instances = synced([ni.clone()]);
+    let mut rotation = rotation(&c, provider, Some(template.clone()));
+    let mut waiting = Waiting::default();
+    waiting
+        .drifted
+        .insert(ni.uid().unwrap(), Timestamp::now() - VALIDATION_DELAY);
+    c.scan(&mut waiting, &mut rotation).await.unwrap();
+    let pool: NodePool = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+    let marked: Node = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+    let request: NodeInstance = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+    assert_eq!(history(&pool)[0].reason, Drifted::REASON);
+    assert!(disrupting(&marked));
+    assert_eq!(marked.annotations()[REPLACEMENTS], request.name_any());
+    assert!(writes.try_recv().is_err());
+    assert_retired(ni, marked, pool, rotation.provider, template, Some(request)).await;
+}
+
+async fn assert_retired(
+    ni: NodeInstance,
+    node: Node,
+    pool: NodePool,
+    provider: Arc<AWSProvider>,
+    template: AWSNodeTemplate,
+    mut replacement: Option<NodeInstance>,
+) {
+    let mut target = destination("other");
+    let mut marked = node.clone();
+    if let Some(request) = &mut replacement {
+        let (ready, mut other) = worker();
+        request.metadata.generation = Some(1);
+        request.metadata.finalizers = ready.metadata.finalizers;
+        request.status = ready.status;
+        let status = request.status.as_mut().unwrap();
+        status.node_name = target.metadata.name.clone();
+        status.provider_id = Some("example:///two".into());
+        other.metadata.name = status.node_name.clone();
+        other.spec.as_mut().unwrap().provider_id = status.provider_id.clone();
+        other.spec.as_mut().unwrap().taints = None;
+        other.status = target.status;
+        target = other;
+    } else {
+        marked = marked_node(&node);
+        marked
+            .annotations_mut()
+            .insert(REASON.into(), DRIFTED.into());
+        marked
+            .annotations_mut()
+            .insert(REPLACEMENTS.into(), String::new());
+    }
+    let source = ni.clone();
+    let current = pool.clone();
+    let ready = replacement.clone();
+    let destination = target.clone();
+    let (tx, mut deletes) = tokio::sync::mpsc::unbounded_channel();
+    let mut c = controller(move |method, path, body| match (method, path) {
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(template)),
+        (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
+        (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
+        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status")
+            if ready.is_none() =>
+        {
+            let mut saved = json!(current);
+            saved["status"]["disruptions"] = body["status"]["disruptions"].clone();
+            Ok(saved)
+        }
+        (Method::PATCH, "/api/v1/nodes/node") if ready.is_none() => {
+            assert_eq!(body["metadata"]["annotations"][REPLACEMENTS], "");
+            Ok(json!(marked))
+        }
+        (Method::GET, "/api/v1/nodes/node") => Ok(json!(marked)),
+        (Method::GET, "/api/v1/nodes/other") => Ok(json!(destination)),
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/nodepools/workers") => Ok(json!(current)),
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(json!(source)),
+        (Method::GET, path)
+            if ready
+                .as_ref()
+                .is_some_and(|ni| path.ends_with(&ni.name_any())) =>
+        {
+            Ok(json!(ready))
+        }
+        (Method::DELETE, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => {
+            tx.send(body["preconditions"].clone()).unwrap();
+            Ok(json!(source))
+        }
+        other => panic!("unexpected request {other:?}"),
+    });
+    c.pools = synced([pool]);
+    c.nodes = synced([node, target]);
+    c.pods = synced([workload()]);
+    c.instances = synced(std::iter::once(ni.clone()).chain(replacement));
+    let mut rotation = rotation(&c, provider, None);
+    let mut waiting = Waiting::default();
+    waiting
+        .drifted
+        .insert(ni.uid().unwrap(), Timestamp::now() - VALIDATION_DELAY);
+    c.scan(&mut waiting, &mut rotation).await.unwrap();
+    assert_eq!(
+        deletes.try_recv().unwrap(),
+        json!({"uid":ni.uid(),"resourceVersion":ni.resource_version()})
+    );
+    assert!(deletes.try_recv().is_err());
 }
