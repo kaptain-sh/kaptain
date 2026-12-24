@@ -31,9 +31,12 @@ use tokio::time::{Instant, timeout};
 
 use super::{Provisioner, capacity, pod};
 use crate::controllers::NODE_POOL_SNAPSHOT;
-use crate::controllers::instance_type::PoolResources;
+use crate::controllers::disruption::owned_by;
+use crate::controllers::instance_type::{PoolResources, active_pool};
+use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::nomination::{self, NOMINATED_PODS};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
+use crate::model::pod::bound;
 use crate::runtime::{Changes, SharedStore};
 use crate::scheduling::{PlannedNode, PoolView};
 
@@ -152,6 +155,50 @@ impl Provisioner {
             }
         }
         requests
+    }
+
+    // The pool status write and source taint may have raced with ordinary provisioning.
+    // Revalidate the entire replacement set before submitting any part of it.
+    pub(super) async fn submit_replacements<T: NodeTemplate>(
+        &self,
+        source: &str,
+        requests: Vec<NodeInstance>,
+    ) -> bool {
+        let mut writer = self.writer.lock().await;
+        let mut reservations = capacity::ReservationCache::default();
+        let Some(mut batch) = Submission::new(self, &mut writer, &mut reservations).await else {
+            return false;
+        };
+        let (Ok(pools), Ok(pods)) = (self.pools.ready().await, self.pods.ready().await) else {
+            return false;
+        };
+        for request in &requests {
+            let Some(name) = request.labels().get(LABEL_NODE_POOL) else {
+                return false;
+            };
+            let Some(pool) = pools.get(&ObjectRef::new(name)) else {
+                return false;
+            };
+            if !active_pool::<T>(&pool)
+                || !owned_by(&pool, request)
+                || request.annotations().get(NODE_POOL_SNAPSHOT) != Some(&pool_snapshot(&pool))
+                || writer.pending.contains_key(&request.name_any())
+                || batch.instances.get(&ObjectRef::from_obj(request)).is_some()
+                || !batch.still_bound(request, source, pods)
+            {
+                return false;
+            }
+            if let Some(limits) = &pool.spec.limits {
+                capacity::charge(&mut batch.usage, &mut reservations, Some(request), None);
+                if !batch.usage[name].within(limits).unwrap_or(false) {
+                    return false;
+                }
+            }
+        }
+        if !batch.is_current(&mut writer.pending) {
+            return false;
+        }
+        writer.write(requests, |_| {}).await
     }
 }
 
@@ -283,6 +330,20 @@ impl Submission {
             batch.index(instance, now);
         }
         Some(batch)
+    }
+
+    fn still_bound(&self, request: &NodeInstance, source: &str, pods: &Store<Pod>) -> bool {
+        let now = Timestamp::now().as_second();
+        nomination::nominated_pods(request).all(|name| {
+            let Some((namespace, pod)) = name.split_once('/') else {
+                return false;
+            };
+            let key = ObjectRef::new(pod).within(namespace);
+            self.nominations.get(name).is_none_or(|&until| until <= now)
+                && pods.get(&key).is_some_and(|pod| {
+                    bound(&pod) == Some(source) && pod.metadata.deletion_timestamp.is_none()
+                })
+        })
     }
 
     fn is_current(&mut self, pending: &mut HashMap<String, Pending>) -> bool {

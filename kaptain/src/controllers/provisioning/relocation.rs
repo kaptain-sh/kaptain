@@ -19,50 +19,105 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
+use kaptain_api::v1alpha1::NodeInstance;
+use kube::ResourceExt;
 
-use super::{Capacity, PlacementMode, PodRequests, Provisioner, selection};
+use super::{Capacity, PlacementMode, PodRequests, Provisioner, plan_nodes, selection, submission};
+use crate::controllers::instance_type::{CandidateResolver, InstanceCatalog};
 use crate::model::pod::bound;
 
 pub(in crate::controllers) trait Simulator: Send + 'static {
-    /// True only if all workloads can move to other Ready nodes.
-    fn simulate(&mut self, source: &str, workloads: Vec<Pod>) -> impl Future<Output = bool> + Send;
+    /// Return all required NodeInstances, an empty list if the Pods fit on Ready nodes,
+    /// or None if a complete placement cannot be proven.
+    fn simulate(
+        &mut self,
+        source: &str,
+        workloads: Vec<Pod>,
+    ) -> impl Future<Output = Option<Vec<NodeInstance>>> + Send;
 }
 
-impl Simulator for Arc<Provisioner> {
-    async fn simulate(&mut self, source: &str, mut workloads: Vec<Pod>) -> bool {
-        for pod in &mut workloads {
-            // The bound node is the old scheduler decision, not a placement constraint.
-            let Some(spec) = &mut pod.spec else {
-                return false;
-            };
-            spec.node_name = None;
+pub(in crate::controllers) trait ReplacementWriter {
+    /// Recheck pool limits and nominations after the caller persists the plan.
+    fn submit_replacements(
+        &mut self,
+        source: &str,
+        replacements: Vec<NodeInstance>,
+    ) -> impl Future<Output = bool> + Send;
+}
+
+pub(super) struct Scheduler<C: InstanceCatalog> {
+    pub(super) resolver: CandidateResolver<C>,
+    pub(super) provisioner: Arc<Provisioner>,
+}
+
+impl<C: InstanceCatalog> Simulator for Scheduler<C> {
+    async fn simulate(
+        &mut self,
+        source: &str,
+        mut workloads: Vec<Pod>,
+    ) -> Option<Vec<NodeInstance>> {
+        if workloads.is_empty() {
+            return Some(Vec::new());
         }
-        let Some(instances) = self.instances().await else {
-            return false;
-        };
+        for pod in &mut workloads {
+            // A bound Pod carries the scheduler's decision, not a constraint on its successor.
+            pod.spec.as_mut()?.node_name = None;
+        }
+        let provisioner = &self.provisioner;
+        let instances = provisioner.instances().await?;
         let now = Timestamp::now();
         let mut selection = selection::reservations(&instances, now);
+        // A partially submitted earlier rotation can still be launching for these Pods.
         if workloads.iter().any(|pod| selection.has_nomination(pod)) {
-            return false;
+            return None;
         }
-        let Ok(store) = self.pods.ready().await else {
-            return false;
-        };
-        let pods = store.state();
+        let pods = provisioner.pods.ready().await.ok()?.state();
         selection.mode = PlacementMode::Relocate { source };
         selection.pods = &pods;
         selection.pending = workloads.iter().collect();
-        let Some((_, _, placement)) = self
+        let (capacity, daemon_sets, placement) = provisioner
             .schedule(&selection, &instances, now, &mut PodRequests::default())
-            .await
-        else {
-            return false;
-        };
-        if placement.ready != workloads.len() {
-            return false;
+            .await?;
+        if placement.deferred != 0 || placement.invalid_requests != 0 {
+            return None;
         }
-        self.activity.nominate(placement.ready_nodes);
-        true
+        if placement.unplaced.is_empty() {
+            provisioner.activity.nominate(placement.ready_nodes);
+            return Some(Vec::new());
+        }
+        let resolved = self
+            .resolver
+            .resolve(&provisioner.pools, &capacity.pools, daemon_sets)
+            .await?;
+        let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
+        let plan = plan_nodes(placement.unplaced, &pools, &capacity).await;
+        if plan.rejected != 0 || plan.deferred != 0 {
+            return None;
+        }
+        let existing: HashSet<_> = instances
+            .iter()
+            .filter_map(|ni| ni.metadata.name.as_deref())
+            .collect();
+        let mut replacements = Vec::new();
+        for node in &plan.nodes {
+            let mut names = Vec::new();
+            for pod in &node.pods {
+                names.push(format!("{}/{}", pod.namespace()?, pod.name_any()));
+            }
+            names.sort_unstable();
+            replacements.push(submission::build(node, &pools, names.join(","), |name| {
+                existing.contains(name)
+            }));
+        }
+        Some(replacements)
+    }
+}
+
+impl<C: InstanceCatalog> ReplacementWriter for Scheduler<C> {
+    async fn submit_replacements(&mut self, source: &str, replacements: Vec<NodeInstance>) -> bool {
+        self.provisioner
+            .submit_replacements::<C::Template>(source, replacements)
+            .await
     }
 }
 

@@ -40,7 +40,7 @@ pub(super) fn id(ni: &NodeInstance) -> Option<&str> {
 }
 
 // Recovery must still recognize the owner if the mutable pool label changed.
-pub(super) fn owned_by(pool: &NodePool, ni: &NodeInstance) -> bool {
+pub(in crate::controllers) fn owned_by(pool: &NodePool, ni: &NodeInstance) -> bool {
     ni.spec.template_ref.kind == pool.spec.template_ref.kind
         && ni.owner_references().iter().any(|owner| {
             owner.controller == Some(true) && Some(&owner.uid) == pool.metadata.uid.as_ref()

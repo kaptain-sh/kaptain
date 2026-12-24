@@ -38,11 +38,12 @@ use serde_json::json;
 use tokio::time::sleep;
 
 pub(super) use self::activity::Activity;
+pub(super) use self::candidate::owned_by;
 use self::candidate::{Candidate, Snapshot, Waiting, active_pools};
 use self::empty::Empty;
 use self::rotation::Rotation;
 use super::node_template::NodeTemplate;
-use super::provisioning::Simulator;
+use super::provisioning::{ReplacementWriter, Simulator};
 use crate::providers::drift::DriftProvider;
 use crate::runtime::{ErrorPolicy, Manager, SharedStore};
 
@@ -92,10 +93,16 @@ fn history(pool: &NodePool) -> &[DisruptionRecord] {
         .map_or(&[], |s| s.disruptions.as_slice())
 }
 
-/// An Empty batch can be trimmed to the budget. Drift is evaluated one source at a time.
+/// An Empty batch can be trimmed to the budget. A drifted source and its
+/// replacements must be accepted together.
 enum DisruptionPlan<'a> {
-    Empty { remove: Vec<Candidate<'a>> },
-    Drifted { remove: Candidate<'a> },
+    Empty {
+        remove: Vec<Candidate<'a>>,
+    },
+    Drifted {
+        remove: Candidate<'a>,
+        create: Vec<NodeInstance>,
+    },
 }
 
 struct Controller {
@@ -116,10 +123,10 @@ pub(super) fn register<T: NodeTemplate>(
     client: Client,
     templates: Api<T>,
     provider: Arc<impl DriftProvider<Template = T>>,
-    simulator: impl Simulator,
+    scheduler: impl Simulator + ReplacementWriter,
     activity: Activity,
 ) {
-    let rotation = Rotation::new(client.clone(), templates, provider, simulator);
+    let rotation = Rotation::new(client.clone(), templates, provider, scheduler);
     let pool_api = Api::all(client.clone());
     let instance_api = Api::all(client.clone());
     let node_api = Api::all(client.clone());
@@ -143,7 +150,10 @@ pub(super) fn register<T: NodeTemplate>(
 impl Controller {
     async fn run(
         self,
-        mut rotation: Rotation<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+        mut rotation: Rotation<
+            impl DriftProvider<Template: NodeTemplate>,
+            impl Simulator + ReplacementWriter,
+        >,
     ) {
         let mut waiting = Waiting::default();
         loop {
@@ -158,7 +168,10 @@ impl Controller {
     async fn scan(
         &self,
         waiting: &mut Waiting,
-        rotation: &mut Rotation<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+        rotation: &mut Rotation<
+            impl DriftProvider<Template: NodeTemplate>,
+            impl Simulator + ReplacementWriter,
+        >,
     ) -> Option<()> {
         let pools = self
             .pools
@@ -183,13 +196,15 @@ impl Controller {
         let snapshot = Snapshot::new(&instances, &nodes, &pods);
         let mut selection = snapshot.select(&active, &self.activity, waiting, Timestamp::now());
         self.sync_activity(selection.updates).await;
-        let mut changed = None;
+        let mut changed = self
+            .resume_rotations(rotation, &pools, &snapshot, &mut selection.drifted)
+            .await;
         match rotation
             .plan(self, &pools, &snapshot, selection.drifted)
             .await
         {
             Ok(Some((pool, plan))) => {
-                changed = Some(pool.name_any());
+                changed.insert(pool.name_any());
                 if let Err(error) = self
                     .execute_plan(pool, &snapshot, plan, waiting, rotation)
                     .await
@@ -203,7 +218,7 @@ impl Controller {
         for pool in &pools {
             let name = pool.name_any();
             // Do not overwrite a reservation with an older pool status from this scan.
-            if changed.as_ref() == Some(&name) {
+            if changed.contains(&name) {
                 continue;
             }
             let remove = selection.empty.remove(name.as_str()).unwrap_or_default();

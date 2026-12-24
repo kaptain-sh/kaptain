@@ -99,14 +99,14 @@ pub(super) fn available(
     pool: &NodePool,
     reason: DisruptionReason,
     snapshot: &Snapshot<'_>,
+    current: Option<&DisruptionRecord>,
 ) -> bool {
-    slots(
-        pool,
-        &reason,
-        &mut history(pool).to_vec(),
-        snapshot,
-        Timestamp::now(),
-    ) > 0
+    let mut records = history(pool).to_vec();
+    // A rotation being resumed already owns its slot.
+    if let Some(current) = current {
+        records.retain(|record| record != current);
+    }
+    slots(pool, &reason, &mut records, snapshot, Timestamp::now()) > 0
 }
 
 fn slots(

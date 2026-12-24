@@ -34,7 +34,7 @@ pub(super) struct Rotation<P: DriftProvider, S> {
     provider: Arc<P>,
     templates: Api<P::Template>,
     budgets: Api<PodDisruptionBudget>,
-    simulator: S,
+    pub(super) scheduler: S,
 }
 
 impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Rotation<P, S> {
@@ -42,14 +42,14 @@ impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Rotation<P, S> {
         client: Client,
         templates: Api<P::Template>,
         provider: Arc<P>,
-        simulator: S,
+        scheduler: S,
     ) -> Self {
         Self {
             cursor: String::new(),
             provider,
             templates,
             budgets: Api::all(client),
-            simulator,
+            scheduler,
         }
     }
 
@@ -64,7 +64,7 @@ impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Rotation<P, S> {
         for pool in pools {
             if let Some(name) = pool.metadata.name.as_deref()
                 && let Some(nodes) = candidates.remove(name)
-                && budget::available(pool, Drifted::REASON, snapshot)
+                && budget::available(pool, Drifted::REASON, snapshot, None)
             {
                 eligible.extend(nodes.into_iter().map(|node| (pool.as_ref(), node)));
             }
@@ -87,16 +87,16 @@ impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Rotation<P, S> {
         if controller.activity.quiet_since(&remove.node.name_any()) > remove.validating_since {
             return Ok(None);
         }
-        if !self
-            .fits(controller, pool, snapshot, remove.ni, remove.node, limits)
+        let Some(create) = self
+            .simulate(controller, pool, snapshot, remove.ni, remove.node, limits)
             .await?
-        {
+        else {
             return Ok(None);
-        }
-        Ok(Some((pool, DisruptionPlan::Drifted { remove })))
+        };
+        Ok(Some((pool, DisruptionPlan::Drifted { remove, create })))
     }
 
-    pub(super) async fn fits(
+    pub(super) async fn simulate(
         &mut self,
         controller: &Controller,
         pool: &NodePool,
@@ -104,23 +104,23 @@ impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Rotation<P, S> {
         ni: &NodeInstance,
         node: &Node,
         limits: Option<EvictionLimits>,
-    ) -> Result<bool, kube::Error> {
+    ) -> Result<Option<Vec<NodeInstance>>, kube::Error> {
         let name = node.name_any();
         if snapshot
             .pods
             .iter()
             .any(|pod| activity::nominated(pod) == Some(name.as_str()))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let (drifted, pods) = tokio::try_join!(
             Drifted::recheck(self.provider.as_ref(), &self.templates, pool, ni, node),
             workload::load_movable(&controller.pod_api, &name, &self.budgets, limits),
         )?;
         let (true, Some(pods)) = (drifted, pods) else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(pods.is_empty() || self.simulator.simulate(&name, pods).await)
+        Ok(self.scheduler.simulate(&name, pods).await)
     }
 }
 
