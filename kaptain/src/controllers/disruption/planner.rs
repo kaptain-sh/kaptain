@@ -39,6 +39,7 @@ pub(super) type Plans<'a> = Vec<(&'a NodePool, Plan<'a>)>;
 
 pub(super) struct Planner<P: DriftProvider, S> {
     pub(super) cursors: HashMap<DisruptionReason, String>,
+    pub(super) multi_cheaper: strategy::MultiCursors,
     pub(super) provider: Arc<P>,
     pub(super) templates: Api<P::Template>,
     pub(super) budgets: Api<PodDisruptionBudget>,
@@ -54,6 +55,7 @@ impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Planner<P, S> {
     ) -> Self {
         Self {
             cursors: HashMap::new(),
+            multi_cheaper: strategy::MultiCursors::default(),
             provider,
             templates,
             budgets: Api::all(client),

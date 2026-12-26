@@ -14,9 +14,11 @@
 
 //! Evaluate disruption reasons in priority order and configure each policy once per pool.
 
+mod cheaper;
 mod drifted;
 mod empty;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +28,7 @@ use kaptain_api::v1alpha1::node_pool::{DisruptionReason, PoolLifecycle};
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::Api;
 
+pub(super) use self::cheaper::MultiCursors;
 use super::budget;
 use super::candidate::ByPool;
 use super::planner::{Plan, Planner, Plans};
@@ -145,12 +148,16 @@ async fn plan_single<'a>(
         1
     };
     let mut eligible = Vec::new();
+    let mut pool_slots = HashMap::new();
     for pool in pools {
         if let Some(name) = pool.metadata.name.as_deref()
             && let Some(nodes) = candidates.remove(name)
-            && budget::available(pool, reason, snapshot, &[])
         {
-            eligible.extend(nodes.into_iter().map(|node| (pool.as_ref(), node)));
+            let slots = budget::available_slots(pool, reason, snapshot, &[]);
+            if slots > 0 {
+                pool_slots.insert(name, slots);
+                eligible.extend(nodes.into_iter().map(|node| (pool.as_ref(), node)));
+            }
         }
     }
     let limits = if eligible.iter().any(|(_, c)| c.busy) {
@@ -163,7 +170,7 @@ async fn plan_single<'a>(
     let cursor = planner.cursors.entry(reason).or_default().as_str();
     eligible.sort_unstable_by_key(|(_, c)| (c.id <= cursor, c.id));
     // Advance even when a workload fails simulation, so other sources get a turn.
-    for (pool, remove) in eligible.into_iter().take(limit) {
+    for &(pool, remove) in eligible.iter().take(limit) {
         planner.cursors.insert(reason, remove.id.into());
         if controller.activity.quiet_since(remove.node_name) > remove.validating_since {
             continue;
@@ -189,6 +196,18 @@ async fn plan_single<'a>(
                 create,
             },
         )]);
+    }
+    if reason == DisruptionReason::Cheaper {
+        return cheaper::plan_multi(
+            planner,
+            controller,
+            pools,
+            snapshot,
+            eligible,
+            &pool_slots,
+            limits.as_ref(),
+        )
+        .await;
     }
     Ok(Vec::new())
 }

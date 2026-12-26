@@ -107,16 +107,25 @@ pub(super) fn remaining(
 
 // Check before loading PDBs. Planning checks again after simulation because
 // a schedule can close while the controller waits for live cluster data.
+pub(super) fn available_slots(
+    pool: &NodePool,
+    reason: DisruptionReason,
+    snapshot: &Snapshot<'_>,
+    current: &[DisruptionRecord],
+) -> usize {
+    let mut records = history(pool).to_vec();
+    // A queued rotation already owns its slots. Revalidate all of them together.
+    records.retain(|record| !current.contains(record));
+    slots(pool, &reason, &records, snapshot, Timestamp::now())
+}
+
 pub(super) fn available(
     pool: &NodePool,
     reason: DisruptionReason,
     snapshot: &Snapshot<'_>,
     current: &[DisruptionRecord],
 ) -> bool {
-    let mut records = history(pool).to_vec();
-    // A queued rotation already owns its slots. Revalidate all of them together.
-    records.retain(|record| !current.contains(record));
-    slots(pool, &reason, &records, snapshot, Timestamp::now()) >= current.len().max(1)
+    available_slots(pool, reason, snapshot, current) >= current.len().max(1)
 }
 
 fn slots(

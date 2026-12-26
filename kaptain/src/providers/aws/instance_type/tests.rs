@@ -146,6 +146,21 @@ impl AWSProvider {
             types.get_mut(name).unwrap().on_demand = Some(HourlyPrice(price));
         }
     }
+
+    pub(crate) fn set_test_spot_prices(&mut self, prices: &[(&str, &str, &str)]) {
+        let mut spot = pricing::SpotPrices::default();
+        for &(name, zone, price) in prices {
+            spot.record(
+                SpotPrice::builder()
+                    .instance_type(InstanceType::from(name))
+                    .availability_zone(zone)
+                    .timestamp(DateTime::from_secs(1))
+                    .spot_price(price)
+                    .build(),
+            );
+        }
+        self.instance_types.get_mut().spot = Arc::new(spot);
+    }
 }
 
 #[tokio::test]

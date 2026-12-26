@@ -161,6 +161,12 @@ pub(super) fn source() -> (NodeInstance, Node, AWSProvider, AWSNodeTemplate) {
 pub(super) fn controller(
     reply: impl Fn(Method, &str, Value) -> Result<Value, StatusCode> + Send + Sync + 'static,
 ) -> Controller {
+    controller_with_uri(move |method, uri, body| reply(method, uri.path(), body))
+}
+
+pub(super) fn controller_with_uri(
+    reply: impl Fn(Method, &http::Uri, Value) -> Result<Value, StatusCode> + Send + Sync + 'static,
+) -> Controller {
     let reply = Arc::new(reply);
     let service = tower::service_fn(move |request: http::Request<Body>| {
         let reply = reply.clone();
@@ -172,7 +178,7 @@ pub(super) fn controller(
             } else {
                 serde_json::from_slice(&data).unwrap()
             };
-            let (status, value) = match reply(parts.method, parts.uri.path(), input) {
+            let (status, value) = match reply(parts.method, &parts.uri, input) {
                 Ok(value) => (StatusCode::OK, value),
                 Err(code) => (
                     code,

@@ -22,8 +22,8 @@ use kube::ResourceExt;
 use serde_json::json;
 
 use super::super::tests::{
-    controller, destination, drift_waiting, drifted_worker, planner, pool, ready_pool,
-    second_worker, source, workload,
+    controller, controller_with_uri, destination, drift_waiting, drifted_worker, planner, pool,
+    ready_pool, second_worker, source, workload,
 };
 use super::super::workload::EvictionLimits;
 use super::super::{Activity, VALIDATION_DELAY, active_pools};
@@ -320,5 +320,265 @@ async fn cheaper_strategy_skips_optimal_nodes_and_plans_after_consolidate_after(
     assert_eq!(
         planned.create[0].annotations()[NOMINATED_PODS],
         "default/api-2"
+    );
+}
+
+fn spot_worker(
+    base_ni: &NodeInstance,
+    base_node: &Node,
+    suffix: &str,
+    provider_id: &str,
+    machine: &str,
+) -> (NodeInstance, Node) {
+    let mut ni = base_ni.clone();
+    ni.metadata.name = Some(format!("worker-{suffix}"));
+    ni.metadata.uid = Some(format!("worker-{suffix}-uid"));
+    ni.labels_mut().extend([
+        (LABEL_INSTANCE_TYPE.into(), machine.into()),
+        (LABEL_ZONE.into(), "us-east-1a".into()),
+        (LABEL_CAPACITY_TYPE.into(), "spot".into()),
+    ]);
+    let mut node = base_node.clone();
+    node.metadata.name = Some(format!("node-{suffix}"));
+    node.metadata.uid = Some(format!("node-{suffix}-uid"));
+    node.spec.as_mut().unwrap().provider_id = Some(provider_id.into());
+    node.status.as_mut().unwrap().allocatable =
+        Some(serde_json::from_value(json!({"cpu": "2", "memory": "8Gi", "pods": "10"})).unwrap());
+    let status = ni.status.as_mut().unwrap();
+    status.node_name = node.metadata.name.clone();
+    status.provider_id = Some(provider_id.into());
+    (ni, node)
+}
+
+fn pod_on(name: &str, node: &str, cpu: &str) -> k8s_openapi::api::core::v1::Pod {
+    let mut pod = workload();
+    pod.metadata.name = Some(name.into());
+    let spec = pod.spec.as_mut().unwrap();
+    spec.node_name = Some(node.into());
+    spec.containers[0].resources =
+        Some(serde_json::from_value(json!({"requests": {"cpu": cpu}})).unwrap());
+    pod
+}
+
+fn pods_by_node_controller(pods: Vec<k8s_openapi::api::core::v1::Pod>) -> Controller {
+    controller_with_uri(move |method, uri, _| match (method, uri.path()) {
+        (Method::GET, "/api/v1/pods") => {
+            let target = uri.query().and_then(|q| {
+                q.split('&')
+                    .find_map(|p| p.strip_prefix("fieldSelector=spec.nodeName%3D"))
+                    .or_else(|| {
+                        q.split('&')
+                            .find_map(|p| p.strip_prefix("fieldSelector=spec.nodeName="))
+                    })
+            });
+            let items: Vec<_> = pods
+                .iter()
+                .filter(|p| {
+                    target.is_none_or(|node| {
+                        p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(node)
+                    })
+                })
+                .collect();
+            Ok(json!({"items": items}))
+        }
+        (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items": []})),
+        other => panic!("unexpected request {other:?}"),
+    })
+}
+
+fn spot_cheaper_pool(budget: u32) -> NodePool {
+    let mut pool = ready_pool();
+    pool.spec.disruption_rules[0].reasons = vec![Cheaper.into()];
+    pool.spec.disruption_rules[0].node_budget = budget;
+    pool.spec.requirements = serde_json::from_value(json!([
+        {"key": LABEL_CAPACITY_TYPE, "operator": "In", "values": ["spot"]}
+    ]))
+    .unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn cheaper_multi_node_merges_two_small_spots_into_one_and_respects_budget() {
+    let (base_ni, base_node, mut provider, template) = source();
+    provider.set_test_spot_prices(&[
+        ("m5.large", "us-east-1a", "0.030"),
+        ("m5.xlarge", "us-east-1a", "0.050"),
+    ]);
+    let provider = Arc::new(provider);
+    let (ni_a, node_a) = spot_worker(&base_ni, &base_node, "a", "example:///a", "m5.large");
+    let (ni_b, node_b) = spot_worker(&base_ni, &base_node, "b", "example:///b", "m5.large");
+    let pod_a = pod_on("api-a", "node-a", "1200m");
+    let pod_b = pod_on("api-b", "node-b", "1200m");
+
+    for (budget, expected_sources) in [(1, 0), (2, 2)] {
+        let pool = spot_cheaper_pool(budget);
+        let mut c = pods_by_node_controller(vec![pod_a.clone(), pod_b.clone()]);
+        c.pools = synced([pool.clone()]);
+        c.nodes = synced([node_a.clone(), node_b.clone()]);
+        c.pods = synced([pod_a.clone(), pod_b.clone()]);
+        c.instances = synced([ni_a.clone(), ni_b.clone()]);
+
+        let pools = [Arc::new(pool)];
+        let nodes = [Arc::new(node_a.clone()), Arc::new(node_b.clone())];
+        let instances = [Arc::new(ni_a.clone()), Arc::new(ni_b.clone())];
+        let pods = [Arc::new(pod_a.clone()), Arc::new(pod_b.clone())];
+        let snapshot = Snapshot::new(&instances, &nodes, &pods);
+        let since = Timestamp::now() - VALIDATION_DELAY;
+        let mut waiting = HashMap::from([(
+            Cheaper,
+            HashMap::from([(ni_a.uid().unwrap(), since), (ni_b.uid().unwrap(), since)]),
+        )]);
+        let candidates = snapshot
+            .select(
+                &active_pools(&pools),
+                &c.activity,
+                &mut waiting,
+                Timestamp::now(),
+            )
+            .take(Cheaper);
+        let mut planner = planner(&c, Arc::clone(&provider), Some(template.clone()));
+        let plans = plan(Cheaper, &mut planner, &c, &pools, &snapshot, candidates)
+            .await
+            .unwrap();
+        if expected_sources == 0 {
+            assert!(plans.is_empty());
+            continue;
+        }
+        let [(_, planned)] = plans.as_slice() else {
+            panic!("expected one multi-node cheaper plan");
+        };
+        assert_eq!(planned.reason, Cheaper);
+        assert_eq!(planned.remove.len(), expected_sources);
+        assert_eq!(planned.create.len(), 1);
+        assert_eq!(
+            planned.create[0].annotations()[NOMINATED_PODS],
+            "default/api-a,default/api-b"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cheaper_multi_node_binary_searches_largest_merge_and_rotates_past_blocked_prefix() {
+    let (base_ni, base_node, mut provider, template) = source();
+    // 2 x 0.030 = 0.060 < 0.070 (fails), 3 x 0.030 = 0.090 > 0.070 (succeeds on 1 m5.xlarge),
+    // 4 nodes exceed 1 m5.xlarge (4500m > 4000m) and 2 x 0.070 = 0.140 >= 0.120 (fails).
+    provider.set_test_spot_prices(&[
+        ("m5.large", "us-east-1a", "0.030"),
+        ("m5.xlarge", "us-east-1a", "0.070"),
+    ]);
+    let workers = [
+        spot_worker(&base_ni, &base_node, "a", "example:///a", "m5.large"),
+        spot_worker(&base_ni, &base_node, "b", "example:///b", "m5.large"),
+        spot_worker(&base_ni, &base_node, "c", "example:///c", "m5.large"),
+        spot_worker(&base_ni, &base_node, "d", "example:///d", "m5.large"),
+    ];
+    let pods_vec = vec![
+        pod_on("api-a", "node-a", "900m"),
+        pod_on("api-b", "node-b", "900m"),
+        pod_on("api-c", "node-c", "900m"),
+        pod_on("api-d", "node-d", "1800m"),
+    ];
+    let mut pool = spot_cheaper_pool(4);
+    // Allow 1 extra node during rotation so 4->2 exceeds limits while 3->1 fits on one m5.xlarge.
+    pool.spec.limits = Some(serde_json::from_value(json!({"nodes": 5})).unwrap());
+    let mut c = pods_by_node_controller(pods_vec.clone());
+    c.pools = synced([pool.clone()]);
+    c.nodes = synced(workers.iter().map(|(_, n)| n.clone()));
+    c.pods = synced(pods_vec.clone());
+    c.instances = synced(workers.iter().map(|(ni, _)| ni.clone()));
+
+    let pools = [Arc::new(pool)];
+    let nodes: Vec<_> = workers.iter().map(|(_, n)| Arc::new(n.clone())).collect();
+    let instances: Vec<_> = workers.iter().map(|(ni, _)| Arc::new(ni.clone())).collect();
+    let pods: Vec<_> = pods_vec.into_iter().map(Arc::new).collect();
+    let snapshot = Snapshot::new(&instances, &nodes, &pods);
+    let since = Timestamp::now() - VALIDATION_DELAY;
+    let mut waiting = HashMap::from([(
+        Cheaper,
+        instances
+            .iter()
+            .map(|ni| (ni.uid().unwrap(), since))
+            .collect(),
+    )]);
+    let candidates = snapshot
+        .select(
+            &active_pools(&pools),
+            &c.activity,
+            &mut waiting,
+            Timestamp::now(),
+        )
+        .take(Cheaper);
+    let mut p = planner(&c, provider, Some(template));
+    let plans = plan(Cheaper, &mut p, &c, &pools, &snapshot, candidates)
+        .await
+        .unwrap();
+    let [(_, planned)] = plans.as_slice() else {
+        panic!("expected 3->1 merge plan");
+    };
+    let removed: Vec<_> = planned.remove.iter().map(|c| c.ni.name_any()).collect();
+    assert_eq!(removed, vec!["worker-a", "worker-b", "worker-c"]);
+    assert_eq!(planned.create.len(), 1);
+    assert_eq!(
+        planned.create[0].annotations()[NOMINATED_PODS],
+        "default/api-a,default/api-b,default/api-c"
+    );
+
+    // Part B: blocked lowest-utilization node rotates out so the next scan merges the other two.
+    let (_, _, mut provider, template) = source();
+    provider.set_test_spot_prices(&[
+        ("m5.large", "us-east-1a", "0.030"),
+        ("m5.xlarge", "us-east-1a", "0.050"),
+    ]);
+    let mut blocked = pod_on("api-a", "node-a", "500m");
+    blocked.spec.as_mut().unwrap().node_selector =
+        Some([("missing".into(), "label".into())].into());
+    let pods_b = vec![
+        blocked,
+        pod_on("api-b", "node-b", "1200m"),
+        pod_on("api-c", "node-c", "1200m"),
+    ];
+    let pool = spot_cheaper_pool(3);
+    let mut c = pods_by_node_controller(pods_b.clone());
+    c.pools = synced([pool.clone()]);
+    c.nodes = synced(workers[..3].iter().map(|(_, n)| n.clone()));
+    c.pods = synced(pods_b.clone());
+    c.instances = synced(workers[..3].iter().map(|(ni, _)| ni.clone()));
+
+    let pools = [Arc::new(pool)];
+    let nodes = nodes[..3].to_vec();
+    let instances = instances[..3].to_vec();
+    let pods: Vec<_> = pods_b.into_iter().map(Arc::new).collect();
+    let snapshot = Snapshot::new(&instances, &nodes, &pods);
+    let mut p = planner(&c, provider, Some(template));
+    let next_candidates = || {
+        let mut w = HashMap::from([(
+            Cheaper,
+            instances
+                .iter()
+                .map(|ni| (ni.uid().unwrap(), since))
+                .collect(),
+        )]);
+        snapshot
+            .select(&active_pools(&pools), &c.activity, &mut w, Timestamp::now())
+            .take(Cheaper)
+    };
+    assert!(
+        plan(Cheaper, &mut p, &c, &pools, &snapshot, next_candidates())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let plans = plan(Cheaper, &mut p, &c, &pools, &snapshot, next_candidates())
+        .await
+        .unwrap();
+    let [(_, planned)] = plans.as_slice() else {
+        panic!("expected rotated 2->1 merge plan on second scan");
+    };
+    let removed: Vec<_> = planned.remove.iter().map(|c| c.ni.name_any()).collect();
+    assert_eq!(removed, vec!["worker-b", "worker-c"]);
+    assert_eq!(planned.create.len(), 1);
+    assert_eq!(
+        planned.create[0].annotations()[NOMINATED_PODS],
+        "default/api-b,default/api-c"
     );
 }
