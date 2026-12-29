@@ -18,8 +18,8 @@ use bigdecimal::{ToPrimitive, num_bigint::BigInt};
 use kaptain_api::cpu::CpuRatio;
 
 // Linux CFS bandwidth limits (kernel/sched/core.c and MAX_BW in kernel/sched/sched.h).
-const MIN_QUOTA_US: i64 = 1_000;
-const MAX_QUOTA_US: i64 = (1 << 44) - 1;
+pub(super) const MIN_QUOTA_US: i64 = 1_000;
+pub(super) const MAX_QUOTA_US: i64 = (1 << 44) - 1;
 
 /// Return a replacement CFS quota in microseconds for the same period, if needed.
 /// Use the current declared quota on every retry, including after a restart or resize.

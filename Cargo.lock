@@ -2090,6 +2090,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "k8s-openapi",
+ "k8s-quantity",
  "kaptain-api",
  "kube",
  "prost",

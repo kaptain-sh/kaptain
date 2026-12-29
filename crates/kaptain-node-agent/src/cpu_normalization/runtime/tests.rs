@@ -25,7 +25,10 @@ use crate::cpu_normalization::protocol::{Container, LinuxContainer, PodSandbox};
 
 fn resources(quota: i64) -> LinuxResources {
     LinuxResources {
-        cpu: Some(LinuxCpu { quota: Some(quota) }),
+        cpu: Some(LinuxCpu {
+            quota: Some(quota),
+            period: None,
+        }),
     }
 }
 
@@ -33,11 +36,14 @@ fn container(current: i64, pending: Option<i64>) -> ContainerRequest {
     ContainerRequest {
         pod: PodSandbox {
             id: "sandbox".into(),
+            name: "pod".into(),
             namespace: "default".into(),
             uid: "uid".into(),
         },
         container: Container {
             id: "app".into(),
+            name: "app".into(),
+            state: 0,
             pod_sandbox_id: "sandbox".into(),
             linux: Some(LinuxContainer {
                 resources: Some(resources(current)),

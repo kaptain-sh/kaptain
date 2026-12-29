@@ -112,6 +112,7 @@ fn adjust(
     let resources = LinuxResources {
         cpu: Some(LinuxCpu {
             quota: Some(target),
+            period: None,
         }),
     };
     if event == ContainerEvent::Create {

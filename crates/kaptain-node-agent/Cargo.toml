@@ -14,6 +14,7 @@ bigdecimal = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 http = "1"
 k8s-openapi.workspace = true
+k8s-quantity = { version = "0.10", features = ["k8s-openapi"] }
 kaptain-api.workspace = true
 kube = { workspace = true, features = ["client", "rustls-tls"] }
 prost = "0.14"

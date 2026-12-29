@@ -18,6 +18,16 @@
 
 use prost::Message;
 
+#[derive(Message)]
+pub(super) struct SnapshotChunk {
+    #[prost(message, repeated, tag = "1")]
+    pub pods: Vec<PodSandbox>,
+    #[prost(message, repeated, tag = "2")]
+    pub containers: Vec<Container>,
+    #[prost(bool, tag = "3")]
+    pub more: bool,
+}
+
 // CreateContainer and UpdateContainer share the first two fields.
 // Only UpdateContainer supplies the new Linux resources in field 3.
 #[derive(Message)]
@@ -34,6 +44,8 @@ pub(super) struct ContainerRequest {
 pub(super) struct PodSandbox {
     #[prost(string, tag = "1")]
     pub id: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
     #[prost(string, tag = "3")]
     pub uid: String,
     #[prost(string, tag = "4")]
@@ -46,6 +58,10 @@ pub(super) struct Container {
     pub id: String,
     #[prost(string, tag = "2")]
     pub pod_sandbox_id: String,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(int32, tag = "4")]
+    pub state: i32,
     #[prost(message, optional, tag = "11")]
     pub linux: Option<LinuxContainer>,
 }
@@ -67,6 +83,8 @@ pub(super) struct LinuxCpu {
     // NRI OptionalInt64 uses the protobuf Int64Value wire format.
     #[prost(message, optional, tag = "2")]
     pub quota: Option<i64>,
+    #[prost(message, optional, tag = "3")]
+    pub period: Option<u64>,
 }
 
 #[derive(Message)]

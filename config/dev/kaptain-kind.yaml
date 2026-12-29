@@ -229,4 +229,4 @@ spec:
         - name: nri
           hostPath:
             path: /var/run/nri
-            type: Directory
+            type: DirectoryOrCreate
