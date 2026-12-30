@@ -16,11 +16,12 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use bit_set::BitSet;
 use k8s_openapi::api::core::v1::Pod;
-use kaptain_packing::{DEFAULT_BEAM_WIDTH, Quote, pack};
+use kaptain_packing::{DEFAULT_BEAM_WIDTH, Quote, candidates};
 
 use super::quota::{Options, Quota};
 use super::{Plan, PlannedNode};
@@ -67,15 +68,34 @@ impl<'a> BatchMatches<'_, 'a> {
         anti_affinity: &AntiAffinity,
         max_cost: HourlyPrice,
     ) -> Option<Plan<'a>> {
+        let Ok(plan) = self
+            .pack_cheaper_checked::<Infallible>(pods, anti_affinity, max_cost, |_, _| Ok(true))
+            .await;
+        plan
+    }
+
+    pub(in crate::scheduling) async fn pack_cheaper_checked<E>(
+        &mut self,
+        pods: Vec<(&'a Pod, Demand<'a>)>,
+        anti_affinity: &AntiAffinity,
+        max_cost: HourlyPrice,
+        mut accept: impl FnMut(
+            &mut Plan<'a>,
+            &mut dyn Iterator<Item = (&Demand<'a>, usize)>,
+        ) -> Result<bool, E>,
+    ) -> Result<Option<Plan<'a>>, E> {
         if pods.is_empty() {
-            return Some(Plan::default());
+            return Ok(Some(Plan::default()));
         }
         if max_cost.0 == 0 {
-            return None;
+            return Ok(None);
         }
-        let (states, mut items) = self
+        let Some((states, mut items)) = self
             .prepare_cheaper_groups(&pods, anti_affinity, max_cost)
-            .await?;
+            .await
+        else {
+            return Ok(None);
+        };
         items.sort_unstable_by_key(|item| {
             (
                 item.offerings,
@@ -89,26 +109,26 @@ impl<'a> BatchMatches<'_, 'a> {
         let pools = self.pools;
         let can_split = pools.iter().map(|p| u64::from(p.budget.nodes)).sum::<u64>() >= 2;
         let width = if can_split { DEFAULT_BEAM_WIDTH } else { 0 };
-        let mut add = |node: Option<&NodeState<'a>>, item: &Item| {
+        let add = |node: Option<&NodeState<'a>>, item: &Item| {
             extend_node(pools, node, &states[item.group], max_cost)
         };
-        let packed = pack(&items, width, &mut add)?;
-        if packed.micro_usd_per_hour >= max_cost.0 {
-            return None;
+        for packed in candidates(&items, width, add) {
+            tokio::task::consume_budget().await;
+            if packed.micro_usd_per_hour >= max_cost.0 {
+                break;
+            }
+            let Some(mut plan) = finalize(pools, &items, &pods, &packed, max_cost).await else {
+                continue;
+            };
+            let mut placements = items
+                .iter()
+                .zip(&packed.assignment)
+                .map(|(item, &index)| (&pods[item.pod].1, index));
+            if accept(&mut plan, &mut placements)? {
+                return Ok(Some(plan));
+            }
         }
-        let split = packed.nodes.len() > 1;
-        if let Some(plan) = finalize(pools, &items, &pods, packed, max_cost).await {
-            return Some(plan);
-        }
-        if !split {
-            return None;
-        }
-        // A 2-node split can exceed remaining pool quota while a 1-node plan still fits.
-        let single = pack(&items, 0, &mut add)?;
-        if single.micro_usd_per_hour >= max_cost.0 {
-            return None;
-        }
-        finalize(pools, &items, &pods, single, max_cost).await
+        Ok(None)
     }
 
     async fn prepare_cheaper_groups(
@@ -278,7 +298,7 @@ async fn finalize<'a>(
     pools: &[PoolView<'_>],
     items: &[Item],
     pods: &[(&'a Pod, Demand<'a>)],
-    packed: kaptain_packing::Plan<NodeState<'a>>,
+    packed: &kaptain_packing::Plan<NodeState<'a>>,
     max_cost: HourlyPrice,
 ) -> Option<Plan<'a>> {
     let mut grouped = vec![Vec::new(); packed.nodes.len()];

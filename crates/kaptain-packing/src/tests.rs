@@ -16,7 +16,7 @@ use super::*;
 
 #[test]
 fn replicas_consider_uneven_splits_even_with_a_narrow_beam() {
-    let plan = pack(&[(); 6], 1, |node: Option<&usize>, _| {
+    let mut plans = candidates(&[(); 6], 1, |node: Option<&usize>, _| {
         let state = node.copied().unwrap_or_default() + 1;
         let micro_usd_per_hour = match state {
             1..=2 => 10,
@@ -27,10 +27,15 @@ fn replicas_consider_uneven_splits_even_with_a_narrow_beam() {
             state,
             micro_usd_per_hour,
         })
-    })
-    .unwrap();
+    });
+    let plan = plans.next().unwrap();
     assert_eq!(plan.micro_usd_per_hour, 35);
     assert_eq!(plan.assignment, [0, 0, 0, 0, 1, 1]);
+    // On a price tie, try the single node before a balanced split.
+    let rest: Vec<_> = plans
+        .map(|p| (p.micro_usd_per_hour, p.nodes.len()))
+        .collect();
+    assert_eq!(rest, [(50, 1), (50, 2), (60, 2)]);
 }
 
 #[test]

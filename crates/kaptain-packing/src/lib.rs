@@ -16,6 +16,9 @@
 //! The caller supplies placement and pricing from a single scheduling snapshot.
 //! Joint quotas, fallback prices and savings against the source still need validation.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 /// Recommended search width for mixed workloads.
 pub const DEFAULT_BEAM_WIDTH: usize = 16;
 
@@ -69,19 +72,20 @@ pub struct Plan<S> {
 pub fn pack<P: Eq, S: Clone>(
     pods: &[P],
     beam_width: usize,
-    mut add: impl FnMut(Option<&S>, &P) -> Option<Quote<S>>,
+    add: impl FnMut(Option<&S>, &P) -> Option<Quote<S>>,
 ) -> Option<Plan<S>> {
-    let n = pods.len();
-    if n == 0 {
-        return Some(Plan {
-            nodes: vec![],
-            assignment: vec![],
-            micro_usd_per_hour: 0,
-        });
-    }
+    candidates(pods, beam_width, add).next()
+}
 
-    // Keep the single-node baseline outside the beam. Any feasible prefix
-    // can open a second node, even if earlier splits have been pruned.
+/// Return complete plans in price order so callers can check joint constraints
+/// such as quota and topology before accepting a replacement. Reconstruct pod
+/// assignments lazily, even when there are many possible replica splits.
+pub fn candidates<P: Eq, S: Clone>(
+    pods: &[P],
+    beam_width: usize,
+    mut add: impl FnMut(Option<&S>, &P) -> Option<Quote<S>>,
+) -> impl Iterator<Item = Plan<S>> {
+    let n = pods.len();
     let mut prefixes: Vec<Quote<S>> = Vec::new();
     for pod in pods {
         let Some(quote) = add(prefixes.last().map(|q| &q.state), pod) else {
@@ -89,47 +93,57 @@ pub fn pack<P: Eq, S: Clone>(
         };
         prefixes.push(quote);
     }
-    let split = if beam_width == 0 || n == 1 {
-        None
-    } else if pods.iter().all(|p| p == &pods[0]) {
-        replicas(n, &prefixes)
-    } else {
-        mixed(pods, beam_width, &prefixes, add)
-    };
-    if prefixes.len() < n {
-        return split;
+    // Keep the single-node baseline outside the beam. A zero-sized right
+    // partition wins ties. Heap construction is linear in the replica count.
+    let mut prices = Vec::new();
+    if prefixes.len() == n {
+        let price = prefixes.last().map_or(0, |q| q.micro_usd_per_hour);
+        prices.push(Reverse((price, 0)));
     }
-    let single = prefixes.pop()?;
-    if split
-        .as_ref()
-        .is_some_and(|plan| plan.micro_usd_per_hour < single.micro_usd_per_hour)
-    {
-        return split;
+    let mut history = Vec::new();
+    let mut beam = Vec::new();
+    if beam_width != 0 && n > 1 {
+        if pods.iter().all(|p| p == &pods[0]) {
+            prices.extend((1..=n / 2).filter_map(|right| {
+                let a = prefixes.get(n - right - 1)?;
+                let b = &prefixes[right - 1];
+                let price = a.micro_usd_per_hour.checked_add(b.micro_usd_per_hour)?;
+                Some(Reverse((price, right)))
+            }));
+        } else {
+            beam = mixed(pods, beam_width, &prefixes, add, &mut history);
+            prices.extend(
+                beam.iter()
+                    .enumerate()
+                    .map(|(i, split)| Reverse((split.micro_usd_per_hour, i + 1))),
+            );
+            // Mixed partitions are already in price order.
+            beam.reverse();
+        }
     }
-    Some(Plan {
-        micro_usd_per_hour: single.micro_usd_per_hour,
-        nodes: vec![single],
-        assignment: vec![0; n],
-    })
-}
-
-fn replicas<S: Clone>(n: usize, prefixes: &[Quote<S>]) -> Option<Plan<S>> {
-    let (micro_usd_per_hour, right) = (1..=n / 2)
-        .filter_map(|right| {
-            let a = prefixes.get(n - right - 1)?;
-            let b = &prefixes[right - 1];
-            Some((
-                a.micro_usd_per_hour.checked_add(b.micro_usd_per_hour)?,
-                right,
-            ))
+    let mut prices = BinaryHeap::from(prices);
+    std::iter::from_fn(move || {
+        let Reverse((micro_usd_per_hour, right)) = prices.pop()?;
+        let mut assignment = vec![0; n];
+        let nodes = if right == 0 {
+            prefixes.last().cloned().into_iter().collect()
+        } else if let Some(split) = beam.pop() {
+            let mut cursor = Some(split.last_right);
+            while let Some(index) = cursor {
+                let (pod, previous) = history[index];
+                assignment[pod] = 1;
+                cursor = previous;
+            }
+            split.nodes.into()
+        } else {
+            assignment[n - right..].fill(1);
+            vec![prefixes[n - right - 1].clone(), prefixes[right - 1].clone()]
+        };
+        Some(Plan {
+            nodes,
+            assignment,
+            micro_usd_per_hour,
         })
-        .min()?;
-    let mut assignment = vec![0; n];
-    assignment[n - right..].fill(1);
-    Some(Plan {
-        nodes: vec![prefixes[n - right - 1].clone(), prefixes[right - 1].clone()],
-        assignment,
-        micro_usd_per_hour,
     })
 }
 
@@ -158,9 +172,9 @@ fn mixed<P, S: Clone>(
     width: usize,
     prefixes: &[Quote<S>],
     mut add: impl FnMut(Option<&S>, &P) -> Option<Quote<S>>,
-) -> Option<Plan<S>> {
+    history: &mut Vec<(usize, Option<usize>)>,
+) -> Vec<Split<S>> {
     let mut beam: Vec<Split<S>> = Vec::new();
-    let mut history = Vec::new();
     // Anchor the first pod on node 0 so each partition is explored only once.
     for (i, pod) in pods.iter().enumerate().skip(1) {
         let mut next = Vec::with_capacity(2 * beam.len() + 1);
@@ -185,25 +199,13 @@ fn mixed<P, S: Clone>(
             }
         }
         if next.is_empty() && i >= prefixes.len() {
-            return None;
+            return Vec::new();
         }
         next.sort_by_key(|s| s.micro_usd_per_hour);
         next.truncate(width);
         beam = next;
     }
-    let best = beam.into_iter().next()?;
-    let mut assignment = vec![0; pods.len()];
-    let mut cursor = Some(best.last_right);
-    while let Some(index) = cursor {
-        let (pod, previous) = history[index];
-        assignment[pod] = 1;
-        cursor = previous;
-    }
-    Some(Plan {
-        nodes: best.nodes.into(),
-        assignment,
-        micro_usd_per_hour: best.micro_usd_per_hour,
-    })
+    beam
 }
 
 #[cfg(test)]

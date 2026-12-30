@@ -121,31 +121,6 @@ impl Group {
                 .sum::<usize>()
     }
 
-    async fn try_place<'a>(
-        &mut self,
-        batch: &mut BatchMatches<'_, 'a>,
-        nodes: &mut [PlannedNode<'a>],
-        quotas: &mut [Quota],
-        pod: &'a Pod,
-        requests: &Requests<'a>,
-    ) -> bool {
-        while !self.choices.is_empty() && self.cursor < nodes.len() {
-            tokio::task::consume_budget().await;
-            batch.stats.plan_attempts += 1;
-            let node = &mut nodes[self.cursor];
-            if let Some((_, choices)) = self.choices.iter().find(|(pool, _)| *pool == node.pool)
-                && node
-                    .try_add(batch, requests, choices, &mut quotas[node.pool])
-                    .await
-            {
-                node.pods.push(pod);
-                return true;
-            }
-            self.cursor += 1;
-        }
-        false
-    }
-
     fn best(&self, pools: &[PoolView<'_>], quotas: &[Quota]) -> Option<(usize, Arc<Options>)> {
         self.choices
             .iter()
@@ -190,66 +165,84 @@ impl<'a> Packer<'a> {
         demand: Demand<'a>,
         anti_affinity: &AntiAffinity,
     ) {
-        match self.add(batch, pod, demand, anti_affinity).await {
-            Eligibility::Matched => {}
-            Eligibility::Deferred => self.plan.deferred += 1,
-            Eligibility::Rejected => self.plan.rejected += 1,
+        let choices = std::iter::once(((), demand));
+        match self.add(batch, pod, choices, anti_affinity).await {
+            Ok(_) => {}
+            Err(Eligibility::Deferred) => self.plan.deferred += 1,
+            Err(_) => self.plan.rejected += 1,
         }
     }
 
-    pub(super) async fn add(
+    /// Try every compatible plan before reserving quota for the first feasible
+    /// launch. Return the successful choice and the selected node index.
+    pub(super) async fn add<T>(
         &mut self,
         batch: &mut BatchMatches<'_, 'a>,
         pod: &'a Pod,
-        demand: Demand<'a>,
+        choices: impl Iterator<Item = (T, Demand<'a>)> + Send,
         anti_affinity: &AntiAffinity,
-    ) -> Eligibility {
-        let Some(spec) = pod.spec.as_ref().filter(|s| !demand.deferred(s)) else {
-            return Eligibility::Deferred;
-        };
-        let mut uncached;
-        let group = if let Some(group) = self.groups.get_mut(&demand) {
-            batch.stats.hits += 1;
-            group
-        } else {
-            let group = batch.match_group(pod, spec, &demand, anti_affinity).await;
-            let bytes = size_of_val(&demand) + demand.heap_bytes() + group.heap_bytes();
-            if !demand.constraints.needs_identity(spec) && batch.stats.reserve(bytes) {
-                self.groups.entry(demand.clone()).or_insert(group)
-            } else {
-                uncached = group;
-                &mut uncached
+    ) -> Result<(T, usize), Eligibility> {
+        let spec = pod.spec.as_ref().ok_or(Eligibility::Deferred)?;
+        let mut fallback = None;
+        let mut failure = Eligibility::Rejected;
+        let nodes = &mut self.plan.nodes;
+        for (key, demand) in choices {
+            if demand.deferred(spec) {
+                return Err(Eligibility::Deferred);
             }
-        };
-        if group
-            .try_place(
-                batch,
-                &mut self.plan.nodes,
-                &mut self.quotas,
-                pod,
-                &demand.requests,
-            )
-            .await
-        {
-            return Eligibility::Matched;
-        }
-        let Some((pool, options)) = group.best(batch.pools, &self.quotas) else {
-            return if group.deferred {
-                Eligibility::Deferred
+            let mut uncached;
+            let group = if let Some(group) = self.groups.get_mut(&demand) {
+                batch.stats.hits += 1;
+                group
             } else {
-                Eligibility::Rejected
+                let group = batch.match_group(pod, spec, &demand, anti_affinity).await;
+                let bytes = size_of_val(&demand) + demand.heap_bytes() + group.heap_bytes();
+                if !demand.constraints.needs_identity(spec) && batch.stats.reserve(bytes) {
+                    self.groups.entry(demand.clone()).or_insert(group)
+                } else {
+                    uncached = group;
+                    &mut uncached
+                }
             };
-        };
+            if group.deferred {
+                failure = Eligibility::Deferred;
+            }
+            if group.choices.is_empty() {
+                continue;
+            }
+            for (i, node) in nodes.iter_mut().enumerate().skip(group.cursor) {
+                tokio::task::consume_budget().await;
+                batch.stats.plan_attempts += 1;
+                let quota = &mut self.quotas[node.pool];
+                if let Some((_, options)) =
+                    group.choices.iter().find(|(pool, _)| *pool == node.pool)
+                    && node.try_add(batch, &demand.requests, options, quota).await
+                {
+                    node.pods.push(pod);
+                    return Ok((key, i));
+                }
+                group.cursor += 1;
+            }
+            if fallback.is_none()
+                && let Some((pool, options)) = group.best(batch.pools, &self.quotas)
+            {
+                fallback = Some((key, pool, options, demand.requests));
+                if nodes.is_empty() {
+                    break;
+                }
+            }
+        }
+        let (key, pool, options, requests) = fallback.ok_or(failure)?;
         self.quotas[pool]
             .open(batch.pools[pool], &mut self.plan.nodes, &options)
             .await;
         self.plan.nodes.push(PlannedNode {
             pool,
             pods: vec![pod],
-            requests: demand.requests,
+            requests,
             options,
         });
-        Eligibility::Matched
+        Ok((key, self.plan.nodes.len() - 1))
     }
 }
 

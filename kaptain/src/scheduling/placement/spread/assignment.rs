@@ -170,37 +170,40 @@ impl<'a> Assignment<'_, '_, 'a> {
             Search::Deferred => return Ok(true),
             Search::Unplaced => {}
         }
-        for &(pool, id) in pending.candidates.launches.iter() {
-            if !item.key.allowed.iter().all(|(key, mask)| {
-                domains.keys[*key].offerings[pool][id].is_some_and(|id| mask.contains(id))
-            }) {
-                continue;
+        let pools = self.batch.pools;
+        let launches = &pending.candidates.launches;
+        let mut choices = launches.iter().copied().filter_map(|(pool, id)| {
+            for (key, mask) in &item.key.allowed {
+                if !domains.keys[*key].offerings[pool][id].is_some_and(|d| mask.contains(d)) {
+                    return None;
+                }
             }
-            let host = Host::Offering(self.batch.pools[pool], id);
+            let host = Host::Offering(pools[pool], id);
             let launch = domains.launch(host, selections);
             let mut demand = item.key.demand.clone();
             demand.launch = Some(Arc::new(launch));
-            // Cheaper validates its entire replacement set atomically. Ordinary
-            // packing must prove this replica fits before it affects later pods.
-            if self.cheaper_than.is_some() {
-                self.result.unplaced.push((item.pod, demand));
-            } else if self
+            Some(((pool, id), demand))
+        });
+        let (pool, id) = if self.cheaper_than.is_some() {
+            let Some((choice, demand)) = choices.next() else {
+                return Ok(false);
+            };
+            self.result.unplaced.push((item.pod, demand));
+            choice
+        } else {
+            let anti = self.targets.anti_affinity;
+            let Ok((choice, _)) = self
                 .packer
-                .add(
-                    &mut self.batch,
-                    item.pod,
-                    demand,
-                    self.targets.anti_affinity,
-                )
+                .add(&mut self.batch, item.pod, choices, anti)
                 .await
-                != Eligibility::Matched
-            {
-                continue;
-            }
-            domains.record(item.pod, host, selections, simulations)?;
-            return Ok(true);
-        }
-        Ok(false)
+            else {
+                return Ok(false);
+            };
+            choice
+        };
+        let host = Host::Offering(pools[pool], id);
+        domains.record(item.pod, host, selections, simulations)?;
+        Ok(true)
     }
 
     async fn candidates(
