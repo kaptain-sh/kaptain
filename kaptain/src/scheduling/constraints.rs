@@ -133,6 +133,15 @@ impl<'a> PodConstraints<'a> {
         Some(constraints)
     }
 
+    // Anti-affinity counts residents independently of the incoming pod's node constraints.
+    pub(super) fn for_anti_affinity() -> Self {
+        Self {
+            selector: Vec::new(),
+            required: Vec::new(),
+            tolerations: vec![TOLERATE_ALL],
+        }
+    }
+
     pub(super) fn includes_all(&self) -> bool {
         self.unrestricted() && self.tolerations.contains(&TOLERATE_ALL)
     }

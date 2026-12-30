@@ -27,7 +27,7 @@ use self::domains::{Domains, Host};
 use super::{Placement, PlacementBatch, PodHosts, Target, Targets, VolumeTopology};
 use crate::model::instance_type::HourlyPrice;
 use crate::scheduling::packing::Packer;
-use crate::scheduling::{BatchMatches, Plan, PoolView, hard_spread};
+use crate::scheduling::{BatchMatches, Plan, PoolView};
 
 impl PlacementBatch<'_, '_> {
     pub(crate) async fn place_with_topology<'a, 'p>(
@@ -58,7 +58,7 @@ impl PlacementBatch<'_, '_> {
             .iter()
             .flat_map(|&pool| (0..pool.indices.len()).map(move |id| Host::Offering(pool, id)));
         let hosts = nodes.chain(launching).map(Host::Existing).chain(offerings);
-        'pods: for (i, (pod, volumes)) in pods.enumerate() {
+        for (i, (pod, volumes)) in pods.enumerate() {
             tokio::task::consume_budget().await;
             let Some(item) = result.prepare(pod, volumes, true, targets.anti_affinity) else {
                 if i < reserved {
@@ -66,20 +66,16 @@ impl PlacementBatch<'_, '_> {
                 }
                 continue;
             };
-            let mut rules = Vec::new();
-            for rule in hard_spread(item.spec) {
-                let Some(rule) = domains
-                    .rule(pod, item.spec, rule, hosts.clone(), sources)
-                    .await?
-                else {
-                    if i < reserved {
-                        return Ok(None);
-                    }
-                    result.deferred += 1;
-                    continue 'pods;
-                };
-                rules.push(rule);
-            }
+            let Some(rules) = domains
+                .rules(pod, item.spec, hosts.clone(), sources)
+                .await?
+            else {
+                if i < reserved {
+                    return Ok(None);
+                }
+                result.deferred += 1;
+                continue;
+            };
             items.push((item, rules));
         }
         domains.index_hosts(&targets.ordered, pools).await;

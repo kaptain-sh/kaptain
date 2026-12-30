@@ -675,6 +675,12 @@ fn web_pod(name: &str) -> Pod {
     pod
 }
 
+fn api_avoiding_web() -> Pod {
+    let mut api = anti_replica("api", LABEL_ZONE, "");
+    api.labels_mut().insert("app".into(), "api".into());
+    api
+}
+
 fn anti_replica(name: &str, topology: &str, extra: &str) -> Pod {
     let mut pod = web_pod(name);
     pod.spec.as_mut().unwrap().affinity = Some(
@@ -691,6 +697,71 @@ podAntiAffinity:
         .unwrap(),
     );
     pod
+}
+
+#[tokio::test]
+async fn required_anti_affinity_separates_new_hosts_and_rejects_cheaper_merges() {
+    let mut pool = ZonePool::new("east", 10, 1);
+    pool.machine.allocatable.insert(RESOURCE_PODS.into(), 4);
+    let pools = [PoolView {
+        budget: PoolBudget {
+            nodes: 3,
+            cores: 3,
+            memory_mib: 3072,
+        },
+        ..pool.view()
+    }];
+    let pods = ["a", "b", "c"].map(|name| anti_replica(name, LABEL_HOSTNAME, ""));
+    let pods = pods.each_ref();
+    let (placement, plan) = plan_replicas(&pods, &pools, None).await.unwrap();
+    assert_eq!((placement.deferred, plan.nodes.len()), (0, 3));
+    // Cheaper can quote at most two replacements.
+    let limit = Some(HourlyPrice(4));
+    let (_, split) = plan_replicas(&pods[..2], &pools, limit).await.unwrap();
+    assert_eq!(split.nodes.len(), 2);
+    assert!(plan_replicas(&pods, &pools, limit).await.is_none());
+}
+
+#[tokio::test]
+async fn asymmetric_anti_affinity_applies_in_both_orders_without_separating_selected_peers() {
+    let owner = api_avoiding_web();
+    let [a, b] = ["a", "b"].map(web_pod);
+    for (pods, remaining) in [([&owner, &a, &b], 1), ([&a, &b, &owner], 2)] {
+        let mut free = slots(3);
+        let (placement, _) = place_in_zones(&pods, &mut free, &[], &[], 0).await;
+        assert_eq!(placement.ready, 3);
+        assert_eq!(free["west"][RESOURCE_PODS], remaining);
+    }
+}
+
+#[tokio::test]
+async fn required_anti_affinity_counts_nominations_and_matches_the_requested_namespaces() {
+    let mut other = replica("reserved");
+    other.metadata.namespace = Some("other".into());
+    let mut old = replica("old");
+    old.spec.as_mut().unwrap().node_name = Some("west".into());
+    old.labels_mut().insert("revision".into(), "v0".into());
+    for (scope, pinned, expected) in [
+        ("", true, Some("east")),
+        ("namespaces: [other]", true, Some("west")),
+        ("namespaceSelector: {}", true, Some("west")),
+        ("namespaceSelector: {}", false, None),
+    ] {
+        let pod = anti_replica("new", LABEL_ZONE, scope);
+        let mut instance = launching("first");
+        if !pinned {
+            Arc::make_mut(&mut instance).spec.requirements[0]
+                .values
+                .push("west".into());
+        }
+        let residents = [(&old, None), (&other, Some(instance.as_ref()))];
+        let (placement, _) = place_in_zones(&[&pod], &mut slots(2), &residents, &[], 0).await;
+        assert_eq!(
+            placement.ready_nodes.iter().next().map(String::as_str),
+            expected
+        );
+        assert_eq!(placement.deferred, usize::from(expected.is_none()));
+    }
 }
 
 #[tokio::test]
@@ -712,4 +783,41 @@ async fn nominated_anti_affinity_blocks_only_its_own_virtual_hostname() {
     .await;
     assert_eq!(result.in_flight, 1);
     assert_eq!(free["west"][RESOURCE_PODS], 0);
+}
+
+#[tokio::test]
+async fn first_fail_reserves_the_only_conflict_free_zone_in_either_order() {
+    let api = api_avoiding_web();
+    let web = web_pod("web");
+    let mut resident = replica("resident");
+    resident.spec.as_mut().unwrap().node_name = Some("west".into());
+    let third = ZonePool::new("third", 10, 1);
+    for pods in [[&web, &api], [&api, &web]] {
+        let (placement, plan) = place_in_zones(
+            &pods,
+            &mut slots(2),
+            &[(&resident, None)],
+            &[third.view()],
+            0,
+        )
+        .await;
+        assert_eq!(placement.ready, 2);
+        assert!(plan.nodes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn prior_drain_reserves_its_new_domain_before_the_next_move() {
+    let api = api_avoiding_web();
+    let web = web_pod("web");
+    let west = ZonePool::new("west", 10, 1);
+    for [earlier, current] in [[&web, &api], [&api, &web]] {
+        let mut ready = slots(2);
+        ready.remove("west");
+        let (placement, plan) =
+            place_in_zones(&[earlier, current], &mut ready, &[], &[west.view()], 1).await;
+        assert_eq!(placement.ready, 1);
+        assert_eq!(plan.nodes.len(), 1);
+        assert_eq!(plan.nodes[0].pods, [current]);
+    }
 }

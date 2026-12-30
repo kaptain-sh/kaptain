@@ -130,7 +130,7 @@ fn hard_spread(spec: &PodSpec) -> impl Iterator<Item = &TopologySpreadConstraint
 }
 
 pub(crate) fn needs_topology(spec: &PodSpec) -> bool {
-    hard_spread(spec).next().is_some()
+    !required_anti_affinity(spec).is_empty() || hard_spread(spec).next().is_some()
 }
 
 fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool, topology_resolved: bool) -> bool {
@@ -142,7 +142,6 @@ fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool, topology_resolve
                 .as_ref()
         });
     required.is_some_and(|terms| !terms.is_empty())
-        || !required_anti_affinity(spec).is_empty()
         || (!topology_resolved && needs_topology(spec))
         || spec.volumes.iter().flatten().any(|v| {
             v.ephemeral.is_some() || (!volumes_resolved && v.persistent_volume_claim.is_some())

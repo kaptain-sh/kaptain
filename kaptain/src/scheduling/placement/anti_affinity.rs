@@ -16,7 +16,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, PodAffinityTerm};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_topology::ALL_NAMESPACES;
 use kube::ResourceExt;
@@ -46,7 +47,7 @@ impl PodScope<'_> {
     }
 }
 
-struct Rule {
+pub(super) struct Rule {
     selector: Result<Selector, ParseExpressionError>,
     namespaces: Vec<String>,
     // Explicit names still apply when namespace labels are unavailable.
@@ -74,44 +75,23 @@ impl AntiAffinity {
             let Some(labels) = &term.label_selector else {
                 continue; // A null labelSelector selects no pods.
             };
-            let mut selector = Selector::try_from(labels.clone());
-            if let Ok(selector) = &mut selector {
-                if let Some(keys) = &labels.match_labels {
-                    self.label_keys.extend(keys.keys().cloned());
-                }
-                for expr in labels.match_expressions.iter().flatten() {
-                    self.label_keys.insert(expr.key.clone());
-                }
-                for key in term.match_label_keys.iter().flatten() {
-                    if let Some(value) = owner.labels().get(key) {
-                        self.label_keys.insert(key.clone());
-                        selector.extend(Expression::Equal(key.clone(), value.clone()));
-                    }
-                }
-                for key in term.mismatch_label_keys.iter().flatten() {
-                    if let Some(value) = owner.labels().get(key) {
-                        self.label_keys.insert(key.clone());
-                        selector.extend(Expression::NotEqual(key.clone(), value.clone()));
-                    }
+            if let Some(labels) = &labels.match_labels {
+                self.label_keys.extend(labels.keys().cloned());
+            }
+            for expr in labels.match_expressions.iter().flatten() {
+                self.label_keys.insert(expr.key.clone());
+            }
+            for key in term
+                .match_label_keys
+                .iter()
+                .chain(&term.mismatch_label_keys)
+                .flatten()
+            {
+                if owner.labels().contains_key(key) {
+                    self.label_keys.insert(key.clone());
                 }
             }
-            let mut namespaces = term.namespaces.clone().unwrap_or_default();
-            if namespaces.is_empty() && term.namespace_selector.is_none() {
-                namespaces.extend(owner.namespace());
-            }
-            let unresolved = match &term.namespace_selector {
-                None => false,
-                Some(ns) if Selector::try_from(ns.clone()).is_ok_and(|s| s.selects_all()) => {
-                    namespaces = vec![ALL_NAMESPACES.into()];
-                    false
-                }
-                Some(_) => true,
-            };
-            let rule = Rule {
-                selector,
-                namespaces,
-                unresolved,
-            };
+            let rule = Rule::new(owner, term, labels);
             if let Some(value) = host.label(&term.topology_key) {
                 let domains = self.domains.entry(term.topology_key.clone()).or_default();
                 domains.entry(value.into_owned()).or_default().push(rule);
@@ -183,7 +163,60 @@ impl AntiAffinity {
     }
 }
 
+pub(super) fn selector(
+    owner: &Pod,
+    labels: &LabelSelector,
+    match_keys: &[String],
+    mismatch_keys: &[String],
+) -> Result<Selector, ParseExpressionError> {
+    let mut selector = Selector::try_from(labels.clone())?;
+    for key in match_keys {
+        if let Some(value) = owner.labels().get(key) {
+            selector.extend(Expression::Equal(key.clone(), value.clone()));
+        }
+    }
+    for key in mismatch_keys {
+        if let Some(value) = owner.labels().get(key) {
+            selector.extend(Expression::NotEqual(key.clone(), value.clone()));
+        }
+    }
+    Ok(selector)
+}
+
 impl Rule {
+    pub(super) fn new(owner: &Pod, term: &PodAffinityTerm, labels: &LabelSelector) -> Self {
+        let selector = selector(
+            owner,
+            labels,
+            term.match_label_keys.as_deref().unwrap_or_default(),
+            term.mismatch_label_keys.as_deref().unwrap_or_default(),
+        );
+        let mut namespaces = term.namespaces.clone().unwrap_or_default();
+        if namespaces.is_empty() && term.namespace_selector.is_none() {
+            namespaces.extend(owner.namespace());
+        }
+        let unresolved = match &term.namespace_selector {
+            None => false,
+            Some(ns) if Selector::try_from(ns.clone()).is_ok_and(|s| s.selects_all()) => {
+                namespaces = vec![ALL_NAMESPACES.into()];
+                false
+            }
+            Some(_) => true,
+        };
+        Self {
+            selector,
+            namespaces,
+            unresolved,
+        }
+    }
+
+    pub(super) fn resolve(self) -> Option<(Selector, Vec<String>)> {
+        if self.unresolved || self.namespaces.is_empty() {
+            return None;
+        }
+        Some((self.selector.ok()?, self.namespaces))
+    }
+
     fn check(&self, pod: &Pod) -> Eligibility {
         let Ok(selector) = &self.selector else {
             return Eligibility::Deferred;
