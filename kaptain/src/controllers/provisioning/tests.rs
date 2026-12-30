@@ -869,11 +869,34 @@ async fn relocation_respects_earlier_drains_without_launching_for_them() {
     deleting.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
     deleting.status.get_or_insert_default().node_name = Some("draining".into());
     let mut web = job();
+    web.labels_mut().insert("app".into(), "web".into());
     web.spec.as_mut().unwrap().node_name = Some("draining".into());
     let mut api = unschedulable("api");
     let spec = api.spec.as_mut().unwrap();
     spec.node_name = Some("source".into());
+    spec.affinity = Some(
+        serde_saphyr::from_str(
+            r#"
+podAntiAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector: {matchLabels: {app: web}}
+"#,
+        )
+        .unwrap(),
+    );
     let mut scheduler = priced_scheduler(vec![web, api.clone()], &deleting);
+    let mut node = (*worker()).clone();
+    node.labels_mut()
+        .insert(crate::labels::LABEL_HOSTNAME.into(), "registered".into());
+    Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([node]);
+    let plan = scheduler
+        .simulate(&["source"], vec![api.clone()])
+        .await
+        .unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].annotations()[NOMINATED_PODS], "default/api");
+
     // Without Ready capacity, even an otherwise viable new node cannot cover the earlier drain.
     Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([]);
     assert!(scheduler.simulate(&["source"], vec![api]).await.is_none());

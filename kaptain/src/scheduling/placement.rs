@@ -24,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 use k8s_openapi::api::core::v1::{Node, NodeSelector, Pod, PodSpec};
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_api::core::v1alpha1::node_pool::RequirementOperator;
-use kaptain_topology::DomainMask;
+use kaptain_topology::{DomainId, DomainMask};
 use kube::ResourceExt;
 
 pub(crate) use self::anti_affinity::AntiAffinity;
@@ -181,7 +181,36 @@ impl Prepared<'_> {
 struct CursorKey<'a> {
     demand: Demand<'a>,
     // A previously skipped domain can reopen after a different replica is placed.
-    allowed: Vec<(usize, DomainMask)>,
+    allowed: Vec<Allowed>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct Allowed {
+    key: usize,
+    mask: Option<DomainMask>,
+    // Missing labels define no common domain for anti-affinity. Spread requires a label.
+    allow_missing: bool,
+}
+
+impl Allowed {
+    fn permits(&self, domain: Option<DomainId>) -> bool {
+        domain.map_or(self.allow_missing, |id| {
+            self.mask.as_ref().is_none_or(|m| m.contains(id))
+        })
+    }
+}
+
+impl CursorKey<'_> {
+    fn heap_bytes(&self) -> usize {
+        self.demand.heap_bytes()
+            + size_of_val(self.allowed.as_slice())
+            + self
+                .allowed
+                .iter()
+                .filter_map(|a| a.mask.as_ref())
+                .map(DomainMask::heap_bytes)
+                .sum::<usize>()
+    }
 }
 
 struct CursorCache<'a> {
@@ -196,14 +225,7 @@ impl<'a> CursorCache<'a> {
             *position = index;
             return;
         }
-        let bytes = size_of::<(CursorKey<'_>, usize)>()
-            + key.demand.heap_bytes()
-            + size_of_val(key.allowed.as_slice())
-            + key
-                .allowed
-                .iter()
-                .map(|(_, mask)| mask.heap_bytes())
-                .sum::<usize>();
+        let bytes = size_of::<(CursorKey<'_>, usize)>() + key.heap_bytes();
         if let Some(left) = self.budget.checked_sub(bytes) {
             self.budget = left;
             self.positions.insert(key.clone(), index);

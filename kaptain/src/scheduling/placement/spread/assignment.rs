@@ -19,13 +19,15 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Pod;
 use kaptain_api::core::v1alpha1::NodeInstance;
-use kaptain_topology::{Constraint, DomainId, FirstFail, SnapshotMismatch};
+use kaptain_topology::{DomainId, FirstFail, SnapshotMismatch};
 
-use super::domains::{Domains, Host, Selection};
+use super::domains::{Domains, Host, Rules, Selection};
 use crate::model::Eligibility;
 use crate::model::instance_type::HourlyPrice;
 use crate::scheduling::packing::Packer;
-use crate::scheduling::placement::{Placement, PodHosts, Prepared, Search, Target, Targets};
+use crate::scheduling::placement::{
+    Allowed, Placement, PodHosts, Prepared, Search, Target, Targets,
+};
 use crate::scheduling::{BatchMatches, CHECKS_PER_YIELD, Plan};
 
 #[derive(Clone, Default)]
@@ -51,7 +53,7 @@ pub(super) struct Assignment<'h, 'p, 'a> {
 impl<'a> Assignment<'_, '_, 'a> {
     pub(super) async fn assign<'p>(
         mut self,
-        items: Vec<(Prepared<'a>, Vec<(usize, Constraint)>)>,
+        items: Vec<(Prepared<'a>, Rules)>,
         domains: &mut Domains<'a>,
         residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)> + Clone,
         hosts: &PodHosts<'_>,
@@ -62,7 +64,14 @@ impl<'a> Assignment<'_, '_, 'a> {
         let mut ordinary = Vec::new();
         for (i, (item, rules)) in items.into_iter().enumerate() {
             tokio::task::consume_budget().await;
-            let selections = domains.selections(item.pod, &rules);
+            let selections = domains.selections(item.pod, &rules)?;
+            if selections.iter().any(|s| domains.keys[s.key].unresolved(s)) {
+                if i < reserved {
+                    return Ok(None);
+                }
+                self.result.deferred += 1;
+                continue;
+            }
             if i >= reserved && selections.is_empty() {
                 ordinary.push(item);
                 continue;
@@ -91,7 +100,7 @@ impl<'a> Assignment<'_, '_, 'a> {
                 }
                 pod.item.key.allowed.clear();
             }
-            self.prepare_candidates(current, domains).await;
+            self.prepare_candidates(current, domains).await?;
             self.place(current, &ordinary, domains).await?;
             let pools = self.batch.pools;
             if let Some(limit) = self.cheaper_than {
@@ -131,34 +140,37 @@ impl<'a> Assignment<'_, '_, 'a> {
         }
     }
 
-    async fn prepare_candidates(&mut self, pending: &mut [Pending<'a>], domains: &Domains<'_>) {
+    // Resident and reserved anti-affinity exclusions cannot reopen within a pass.
+    // Spread skew can change on every placement, so only apply it in attempt().
+    async fn prepare_candidates(
+        &mut self,
+        pending: &mut [Pending<'a>],
+        domains: &Domains<'_>,
+    ) -> Result<(), SnapshotMismatch> {
         let mut cached = HashMap::new();
         for pod in pending {
             tokio::task::consume_budget().await;
-            let item = &pod.item;
-            let selections = &pod.selections;
-            let demand = &item.key.demand;
+            let item = &mut pod.item;
+            for s in &pod.selections {
+                item.key.allowed.push(domains.keys[s.key].projection(s)?);
+            }
             let reusable = item.reusable();
-            let keys: Vec<_> = selections
-                .iter()
-                .map(|s| (s.key, s.rule.is_some()))
-                .collect();
-            let cache_key = (demand.clone(), keys);
-            pod.candidates = if let Some(choice) = cached.get(&cache_key).filter(|_| reusable) {
-                Candidates::clone(choice)
+            if let Some(choice) = cached.get(&item.key).filter(|_| reusable) {
+                pod.candidates = Candidates::clone(choice);
             } else {
-                let choice = self.candidates(item, selections, domains).await;
-                let bytes = size_of_val(&cache_key)
+                pod.candidates = self.candidates(item, domains).await;
+                let bytes = size_of_val(&item.key)
                     + size_of::<Candidates>()
-                    + demand.heap_bytes()
-                    + size_of_val(cache_key.1.as_slice())
-                    + size_of_val(choice.launches.as_ref());
+                    + item.key.heap_bytes()
+                    + size_of_val(pod.candidates.launches.as_ref());
                 if reusable && self.batch.stats.reserve(bytes) {
-                    cached.insert(cache_key, choice.clone());
+                    cached.insert(item.key.clone(), pod.candidates.clone());
                 }
-                choice
-            };
+            }
+            // The cursor key is rebuilt at placement. Do not retain a bitmap per pod.
+            item.key.allowed.clear();
         }
+        Ok(())
     }
 
     async fn place(
@@ -213,19 +225,9 @@ impl<'a> Assignment<'_, '_, 'a> {
         let item = &mut pending.item;
         let selections = &pending.selections;
         let replacement = self.cheaper_than.is_some();
-        let mut reuse = true;
         for selection in selections {
-            if let Some(rule) = &selection.rule {
-                let key = &domains.keys[selection.key];
-                let mask = key
-                    .topology
-                    .simulate()
-                    .allowed_domains(rule, &selection.matches)?;
-                if mask.is_empty() && key.fixed() {
-                    return Ok(false);
-                }
-                reuse &= !mask.is_empty();
-                item.key.allowed.push((selection.key, mask));
+            if !domains.keys[selection.key].filters(selection, &mut item.key.allowed)? {
+                return Ok(false);
             }
         }
         let allowed = &item.key.allowed;
@@ -235,8 +237,14 @@ impl<'a> Assignment<'_, '_, 'a> {
                 if ready_only && !matches!(target, Target::Ready(_)) {
                     return false;
                 }
-                allowed.iter().all(|(key, mask)| {
-                    domains.keys[*key].targets[i].is_some_and(|id| mask.contains(id))
+                allowed.iter().all(|a| {
+                    let domain = domains.keys[a.key].targets[i];
+                    // A missing label on a registered node defines no common domain.
+                    // A launching instance can still acquire a conflicting label.
+                    if domain.is_none() && matches!(target.registered(), Target::InFlight(..)) {
+                        return false;
+                    }
+                    a.permits(domain)
                 })
             })
             .await
@@ -253,9 +261,9 @@ impl<'a> Assignment<'_, '_, 'a> {
         let pools = self.batch.pools;
         let launches = &pending.candidates.launches;
         let mut choices = launches.iter().copied().filter_map(|(pool, id)| {
-            for (key, mask) in allowed {
-                let key = &domains.keys[*key];
-                if key.fixed() && !key.offerings[pool][id].is_some_and(|d| mask.contains(d)) {
+            for a in allowed {
+                let key = &domains.keys[a.key];
+                if key.fixed() && !a.permits(key.offerings[pool][id]) {
                     return None;
                 }
             }
@@ -272,8 +280,11 @@ impl<'a> Assignment<'_, '_, 'a> {
             self.result.unplaced.push((item.pod, demand));
             (choice, None)
         } else {
+            let reuse = allowed.iter().all(|a| {
+                domains.keys[a.key].fixed() || a.mask.as_ref().is_none_or(|mask| !mask.is_empty())
+            });
             let eligible =
-                reuse.then_some(|i| allowed.iter().all(|(k, m)| domains.keys[*k].permits(m, i)));
+                reuse.then_some(|i| allowed.iter().all(|a| domains.keys[a.key].permits(a, i)));
             let anti = self.targets.anti_affinity;
             let Ok((choice, index)) = self
                 .packer
@@ -292,12 +303,8 @@ impl<'a> Assignment<'_, '_, 'a> {
         Ok(true)
     }
 
-    async fn candidates(
-        &mut self,
-        item: &Prepared<'a>,
-        selections: &[Selection<'_>],
-        domains: &Domains<'_>,
-    ) -> Candidates {
+    async fn candidates(&mut self, item: &Prepared<'a>, domains: &Domains<'_>) -> Candidates {
+        let selections = &item.key.allowed;
         // Count actual combinations only. Reuse the scratch row across offerings.
         let mut seen = HashMap::new();
         let mut row = (Vec::with_capacity(selections.len()), None);
@@ -360,15 +367,15 @@ impl<'a> Assignment<'_, '_, 'a> {
 
 // A missing label blocks a declared rule, but a pod merely selected by another
 // group's rule may still land there without incrementing that group's counts.
-fn project<'s, 'a: 's>(
-    selections: impl Iterator<Item = &'s Selection<'a>>,
+fn project<'s>(
+    selections: impl Iterator<Item = &'s Allowed>,
     row: &mut Vec<Option<DomainId>>,
     value: impl Fn(usize) -> Option<DomainId>,
 ) -> bool {
     row.clear();
     for selection in selections {
         let domain = value(selection.key);
-        if domain.is_none() && selection.rule.is_some() {
+        if !selection.permits(domain) {
             return false;
         }
         row.push(domain);
