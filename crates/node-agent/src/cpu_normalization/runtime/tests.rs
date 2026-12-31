@@ -21,94 +21,6 @@ use kube::client::Body;
 use serde_json::json;
 
 use super::*;
-use crate::cpu_normalization::protocol::{Container, LinuxContainer, PodSandbox};
-
-fn resources(quota: i64) -> LinuxResources {
-    LinuxResources {
-        cpu: Some(LinuxCpu { quota: Some(quota) }),
-    }
-}
-
-fn container(current: i64, pending: Option<i64>) -> ContainerRequest {
-    ContainerRequest {
-        pod: PodSandbox {
-            id: "sandbox".into(),
-            namespace: "default".into(),
-            uid: "uid".into(),
-        },
-        container: Container {
-            id: "app".into(),
-            pod_sandbox_id: "sandbox".into(),
-            linux: Some(LinuxContainer {
-                resources: Some(resources(current)),
-            }),
-        },
-        linux_resources: pending.map(resources),
-    }
-}
-
-fn call(
-    ratio: &CpuRatio,
-    event: ContainerEvent,
-    req: ContainerRequest,
-) -> Result<Vec<u8>, &'static str> {
-    adjust(ratio, event, &req.encode_to_vec())
-}
-
-#[test]
-fn create_scales_the_pending_spec_and_update_replaces_it_from_the_new_request() {
-    for (ratio, target, resized) in [("1.25", 80_000, 20_000), ("0.8", 125_000, 31_250)] {
-        let ratio = ratio.parse().unwrap();
-        let create = call(&ratio, ContainerEvent::Create, container(100_000, None)).unwrap();
-        let adjust = CreateResponse::decode(&*create).unwrap().adjust;
-        assert_eq!(adjust.linux.resources.cpu.unwrap().quota, Some(target));
-        // On a retry the runtime still intends to apply the unscaled 25000.
-        for previous in [target, resized] {
-            let reply = call(
-                &ratio,
-                ContainerEvent::Update,
-                container(previous, Some(25_000)),
-            )
-            .unwrap();
-            let changes = UpdateResponse::decode(&*reply).unwrap().update;
-            assert_eq!(changes.len(), 1);
-            assert_eq!(changes[0].container_id, "app");
-            assert_eq!(
-                changes[0].linux.resources.cpu.as_ref().unwrap().quota,
-                Some(resized)
-            );
-        }
-    }
-}
-
-#[test]
-fn no_patch_preserves_unlimited_updates_and_missing_quota() {
-    let ratio = "1.25".parse().unwrap();
-    for quota in [None, Some(-1), Some(0), Some(1000)] {
-        assert!(
-            call(&ratio, ContainerEvent::Update, container(80_000, quota))
-                .unwrap()
-                .is_empty()
-        );
-    }
-    assert!(
-        call(
-            &"1".parse().unwrap(),
-            ContainerEvent::Create,
-            container(100_000, None)
-        )
-        .unwrap()
-        .is_empty()
-    );
-    let mut unrelated = container(100_000, None);
-    unrelated.pod.id = "other".into();
-    assert!(
-        call(&ratio, ContainerEvent::Create, unrelated)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(call(&ratio, ContainerEvent::Update, container(10_000, Some(500))).is_err());
-}
 
 #[tokio::test]
 async fn only_connects_for_the_registered_local_node_with_a_valid_ratio() {
@@ -151,31 +63,79 @@ async fn only_connects_for_the_registered_local_node_with_a_valid_ratio() {
     }
 }
 
-// Encoded independently with github.com/containerd/nri/pkg/api v0.11.0.
-// The requests include memory, shares and period. Only quota may be returned.
+fn notification(quota: i64) -> StateChange {
+    use crate::cpu_normalization::protocol::{
+        Container, LinuxContainer, LinuxCpu, LinuxPod, LinuxResources, PodSandbox,
+    };
+
+    StateChange {
+        event: nri::POST_UPDATE,
+        pod: PodSandbox {
+            id: "sandbox".into(),
+            uid: "abcd".into(),
+            namespace: "default".into(),
+            linux: Some(LinuxPod {
+                cgroup_parent: "/kubepods.slice/kubepods-podabcd.slice".into(),
+            }),
+        },
+        container: Container {
+            id: "a".repeat(64),
+            pod_sandbox_id: "sandbox".into(),
+            state: RUNNING,
+            linux: Some(LinuxContainer {
+                resources: Some(LinuxResources {
+                    cpu: Some(LinuxCpu {
+                        quota: Some(quota),
+                        period: Some(100_000),
+                    }),
+                }),
+            }),
+        },
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_limit_or_disconnect_cancels_the_previous_rechecks() {
+    let ratio = "0.5".parse().unwrap();
+    let root = Path::new("/dev/null");
+    let mut retries = Retries::default();
+    retries.schedule(notification(100_000), &ratio, root);
+    let id = "a".repeat(64);
+    let old = retries.0[&id].abort_handle();
+    retries.schedule(notification(50_000), &ratio, root);
+    let resized = retries.0[&id].abort_handle();
+    retries.schedule(notification(-1), &ratio, root);
+    assert!(retries.0.is_empty());
+    retries.schedule(notification(100_000), &ratio, root);
+    let last = retries.0[&id].abort_handle();
+    drop(retries);
+    tokio::task::yield_now().await;
+    assert!(old.is_finished() && resized.is_finished() && last.is_finished());
+}
+
 #[test]
-fn matches_containerd_nri_wire_examples() {
-    let create = [
-        10, 10, 10, 1, 112, 26, 1, 117, 34, 2, 110, 115, 18, 36, 10, 1, 99, 18, 1, 112, 90, 28, 26,
-        26, 10, 5, 10, 3, 8, 128, 8, 18, 17, 10, 3, 8, 128, 4, 18, 4, 8, 160, 141, 6, 26, 4, 8,
-        160, 141, 6,
-    ];
-    let update = [
-        10, 10, 10, 1, 112, 26, 1, 117, 34, 2, 110, 115, 18, 36, 10, 1, 99, 18, 1, 112, 90, 28, 26,
-        26, 10, 5, 10, 3, 8, 128, 8, 18, 17, 10, 3, 8, 128, 4, 18, 4, 8, 128, 241, 4, 26, 4, 8,
-        160, 141, 6, 26, 26, 10, 5, 10, 3, 8, 128, 8, 18, 17, 10, 3, 8, 128, 4, 18, 4, 8, 168, 195,
-        1, 26, 4, 8, 160, 141, 6,
-    ];
-    let ratio = "1.25".parse().unwrap();
-    // Create at 100000 us, then resize the same container from 80000 to 25000 us.
-    assert_eq!(
-        adjust(&ratio, ContainerEvent::Create, &create).unwrap(),
-        [10, 12, 50, 10, 18, 8, 18, 6, 18, 4, 8, 128, 241, 4]
-    );
-    assert_eq!(
-        adjust(&ratio, ContainerEvent::Update, &update).unwrap(),
-        [
-            10, 15, 10, 1, 99, 18, 10, 10, 8, 18, 6, 18, 4, 8, 160, 156, 1
-        ]
-    );
+fn snapshot_matches_across_chunks_and_propagates_initial_write_errors() {
+    let change = notification(100_000);
+    let ratio = "0.5".parse().unwrap();
+    let mut snapshot = Snapshot::default();
+    for chunk in [
+        Snapshot {
+            containers: vec![change.container],
+            ..Default::default()
+        },
+        Snapshot {
+            pods: vec![change.pod],
+            ..Default::default()
+        },
+    ] {
+        snapshot.merge(chunk.encode_to_vec().as_slice()).unwrap();
+    }
+    assert!(reconcile_snapshot(snapshot, &ratio, Path::new("/dev/null")).is_err());
+    let mut stopped = notification(100_000);
+    stopped.container.state = 4;
+    let snapshot = Snapshot {
+        pods: vec![stopped.pod],
+        containers: vec![stopped.container],
+    };
+    reconcile_snapshot(snapshot, &ratio, Path::new("/dev/null")).unwrap();
 }

@@ -143,6 +143,8 @@ cargo test --locked --jobs 1 -p kaptain --lib providers::aws::instance_type::cpu
 
 The [Kind manifest](../config/dev/kaptain-kind.yaml) deploys `cpu-normalization`
 as UID 0 with the NRI directory mounted read-only. It stays idle by default.
-To enable it, allow external NRI plugins in containerd and uncomment
-`cpuNormalizationBaseline` before deployment. The controller and node agent
-read this setting at startup.
+Use fresh nodes with containerd, external NRI connections and systemd cgroup v2.
+Uncomment `cpuNormalizationBaseline` and both `pod-cgroups` blocks before deployment.
+Verify the host path points to the node's kubepods slice. This grants the CPU
+container write access to that subtree. Replace nodes previously normalized
+through OCI adjustments to avoid scaling existing quotas twice.

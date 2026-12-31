@@ -15,6 +15,8 @@
 //! Normalize container CPU limits using the ratio published on the Node.
 
 #[cfg(unix)]
+mod cgroup;
+#[cfg(unix)]
 mod protocol;
 mod quota;
 #[cfg(unix)]

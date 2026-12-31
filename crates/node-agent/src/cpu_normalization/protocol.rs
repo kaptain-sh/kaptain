@@ -13,21 +13,28 @@
 // limitations under the License.
 
 //! CPU fields of containerd/nri v0.11 pkg/api/api.proto (nri.pkg.api.v1alpha1).
-//! Decode only the inputs we use and send sparse adjustments. NRI merges them
-//! with the pending resources, so we never echo unrelated fields or claim ownership.
+//! Only the snapshot and post-event fields used for cgroup reconciliation.
 
 use prost::Message;
 
-// CreateContainer and UpdateContainer share the first two fields.
-// Only UpdateContainer supplies the new Linux resources in field 3.
+pub(super) const RUNNING: i32 = 3;
+
 #[derive(Message)]
-pub(super) struct ContainerRequest {
-    #[prost(message, required, tag = "1")]
-    pub pod: PodSandbox,
+pub(super) struct Snapshot {
+    #[prost(message, repeated, tag = "1")]
+    pub pods: Vec<PodSandbox>,
+    #[prost(message, repeated, tag = "2")]
+    pub containers: Vec<Container>,
+}
+
+#[derive(Message)]
+pub(super) struct StateChange {
+    #[prost(int32, tag = "1")]
+    pub event: i32,
     #[prost(message, required, tag = "2")]
+    pub pod: PodSandbox,
+    #[prost(message, required, tag = "3")]
     pub container: Container,
-    #[prost(message, optional, tag = "3")]
-    pub linux_resources: Option<LinuxResources>,
 }
 
 #[derive(Message)]
@@ -38,6 +45,14 @@ pub(super) struct PodSandbox {
     pub uid: String,
     #[prost(string, tag = "4")]
     pub namespace: String,
+    #[prost(message, optional, tag = "8")]
+    pub linux: Option<LinuxPod>,
+}
+
+#[derive(Message)]
+pub(super) struct LinuxPod {
+    #[prost(string, tag = "3")]
+    pub cgroup_parent: String,
 }
 
 #[derive(Message)]
@@ -46,6 +61,8 @@ pub(super) struct Container {
     pub id: String,
     #[prost(string, tag = "2")]
     pub pod_sandbox_id: String,
+    #[prost(int32, tag = "4")]
+    pub state: i32,
     #[prost(message, optional, tag = "11")]
     pub linux: Option<LinuxContainer>,
 }
@@ -67,42 +84,6 @@ pub(super) struct LinuxCpu {
     // NRI OptionalInt64 uses the protobuf Int64Value wire format.
     #[prost(message, optional, tag = "2")]
     pub quota: Option<i64>,
-}
-
-#[derive(Message)]
-pub(super) struct CreateResponse {
-    #[prost(message, required, tag = "1")]
-    pub adjust: ContainerAdjustment,
-}
-
-#[derive(Message)]
-pub(super) struct ContainerAdjustment {
-    #[prost(message, required, tag = "6")]
-    pub linux: LinuxAdjustment,
-}
-
-#[derive(Message)]
-pub(super) struct LinuxAdjustment {
-    #[prost(message, required, tag = "2")]
-    pub resources: LinuxResources,
-}
-
-#[derive(Message)]
-pub(super) struct UpdateResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub update: Vec<ContainerUpdate>,
-}
-
-#[derive(Message)]
-pub(super) struct ContainerUpdate {
-    #[prost(string, tag = "1")]
-    pub container_id: String,
-    #[prost(message, required, tag = "2")]
-    pub linux: LinuxUpdate,
-}
-
-#[derive(Message)]
-pub(super) struct LinuxUpdate {
-    #[prost(message, required, tag = "1")]
-    pub resources: LinuxResources,
+    #[prost(message, optional, tag = "3")]
+    pub period: Option<u64>,
 }

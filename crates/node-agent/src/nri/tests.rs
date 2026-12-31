@@ -95,7 +95,7 @@ async fn early_configure_needs_registration_confirmation_before_the_deadline() {
                 tokio::time::advance(HANDSHAKE).await;
             }
         };
-        let (outcome, ()) = tokio::join!(subscribe(socket), runtime);
+        let (outcome, ()) = tokio::join!(subscribe(socket, EVENTS), runtime);
         if confirm {
             outcome.unwrap();
         } else {
@@ -145,9 +145,17 @@ async fn readiness_waits_for_the_final_sync_reply_and_never_blocks_events() {
     for finish in [false, true] {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let ready = std::cell::Cell::new(false);
-        let agent = serve_with_sync(
+        let chunks = std::cell::RefCell::new(Vec::new());
+        let agent = observe(
             socket,
-            |_, _| Ok(vec![1]),
+            |_, more| {
+                chunks.borrow_mut().push(more);
+                Ok(())
+            },
+            |data| {
+                assert_eq!(data, b"notification");
+                Ok(())
+            },
             |stopped| async {
                 ready.set(true);
                 stopped.await.unwrap();
@@ -157,7 +165,8 @@ async fn readiness_waits_for_the_final_sync_reply_and_never_blocks_events() {
             read_rpc(&mut peer, 2, 1, 1).await;
             fragment(&mut peer, 2, &[0, 0, 0, 0, 0, 0, 0, 1, 2, 0]).await;
             fragment(&mut peer, 1, &call(1, "Configure", &[])).await;
-            read_rpc(&mut peer, 1, 1, 2).await;
+            let reply = read_rpc(&mut peer, 1, 1, 2).await;
+            assert_eq!(Response::decode(&*reply).unwrap().payload, [16, 192, 2]);
             assert!(!ready.get());
             fragment(&mut peer, 1, &call(3, "Synchronize", &[24, 1])).await;
             read_rpc(&mut peer, 1, 3, 2).await;
@@ -169,9 +178,11 @@ async fn readiness_waits_for_the_final_sync_reply_and_never_blocks_events() {
             fragment(&mut peer, 1, &call(5, "Synchronize", &[])).await;
             read_rpc(&mut peer, 1, 5, 2).await;
             assert!(ready.get());
-            fragment(&mut peer, 1, &call(7, "CreateContainer", &[])).await;
+            assert_eq!(*chunks.borrow(), [true, false]);
+            fragment(&mut peer, 1, &call(7, "StateChange", b"notification")).await;
             let response = read_rpc(&mut peer, 1, 7, 2).await;
-            assert_eq!(Response::decode(&*response).unwrap().payload, [1]);
+            let reply = Response::decode(&*response).unwrap();
+            assert!(reply.status.is_none() && reply.payload.is_empty());
             fragment(&mut peer, 1, &call(9, "Shutdown", &[])).await;
             read_rpc(&mut peer, 1, 9, 2).await;
         };

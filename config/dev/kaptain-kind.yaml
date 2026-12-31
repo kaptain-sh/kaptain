@@ -267,6 +267,8 @@ spec:
             - name: nri
               mountPath: /var/run/nri
               readOnly: true
+            # - name: pod-cgroups
+            #   mountPath: /host-kubepods
       volumes:
         - name: config
           configMap:
@@ -275,3 +277,7 @@ spec:
           hostPath:
             path: /var/run/nri
             type: DirectoryOrCreate
+        # - name: pod-cgroups
+        #   hostPath:
+        #     path: /sys/fs/cgroup/kubelet.slice/kubelet-kubepods.slice
+        #     type: Directory
